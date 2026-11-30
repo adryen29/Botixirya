@@ -29,10 +29,10 @@ from threading import Thread
 # VARIABLES MODIFIABLES (VISIBLES)
 # ==========================================
 COMMAND_PREFIX = "<aav>"
-BOT_VERSION = "étape 1"          # affichée par <aav>status et au démarrage
+BOT_VERSION = "étape 2.1"          # affichée par <aav>status et au démarrage
 LOG_CHANNEL_ID = 1478437400496705721
 DB_CHANNEL_ID = 1479105188454338611             # Salon Discord servant de base de données
-VERIFY_CHANNEL_ID = 1478658827682582662
+VERIFY_CHANNEL_ID = 1478669348989177997
 ROLE_UNVERIFIED_ID = 1478658867415089263
 ROLE_VERIFIED_ID = 1477170552950231164
 MANUAL_LOG_CHANNEL_ID = 1510623278379565288   # Logs actions manuelles Discord
@@ -57,6 +57,7 @@ ONLINE_COUNTER_CHANNEL_ID = 1477628409826906183  # Salon vocal affichant le nomb
 
 # --- MongoDB + copie de secours quotidienne ---
 DB_NAME = "botixirya"
+AUTOMOD_LOG_CHANNEL_ID = 1577096768284266637   # Logs de l'automod
 BACKUP_JSON_CHANNEL_ID = 1577069700561510623   # Salon privé backup-json (0 = copie désactivée)
 COMMAND_ERRORS_CHANNEL_NAME = "commands-errors"   # rapports de bugs (sinon : salon de logs)
 BACKUP_KEEP = 14                # Nombre de copies conservées
@@ -185,11 +186,12 @@ current_count = 0
 last_user_id = None
 active_counting_channel = 0
 commands_on_backup = False
-deletion_tracker = {}
 quarantined_users = {}
 safe_users = set()
 mutes_data = {}         # {"guild_id:user_id": {"had_verified": bool}} — membres actuellement mutés
 backup_meta = {"last": None}
+raid_mode = {"until": 0}                            # fin du mode raid (timestamp)
+automod_settings = {"mode": "on", "rules": {}}      # on, test ou off ; règles désactivées individuellement
 purchase_status = {}    # {"UGC": {"ok": ts, "error": str|None, "error_at": ts, "sale": ts}} — pour status
 cookie_status = {"ok": None, "at": 0, "detail": ""}
 purchase_items = {}     # {item_id: {"n": nom, "t": type}} — évite de répéter le nom dans chaque achat
@@ -247,7 +249,7 @@ LOGGED_ADMIN_COMMANDS = {
     'tempmute', 'unmute', 'safe', 'removesafe', 'TicketCreatingChannel',
     'SetTableChannel', 'AddTableLine', 'SetTableValue', 'RemoveTableValue',
     'GetTableUserValue', 'RemoveTopBoardRobux', 'backup', 'COMMANDSON',
-    'setuprobloxverify', 'setupverify', 'SetTotalRaised', 'BackupNow', 'BackupRestore', 'ManualLink', 'cashout', 'AdjustInviteBalance', 'ResetInviteFlag',
+    'setuprobloxverify', 'setupverify', 'quarantine', 'raidmode', 'automod', 'SetTotalRaised', 'BackupNow', 'BackupRestore', 'ManualLink', 'cashout', 'AdjustInviteBalance', 'ResetInviteFlag',
     'warn', 'bigwarn', 'unwarn', 'unbigwarn'
 }
 
@@ -466,6 +468,8 @@ def state_view():
         },
         "total_raised": {"value": total_raised},
         "backup": backup_meta,
+        "raid_mode": raid_mode,
+        "automod": automod_settings,
     }
 
 
@@ -507,6 +511,7 @@ async def load_data():
     global purchase_counts, purchase_items, quarantined_users, safe_users, purchase_processed_ids
     global purchase_leaderboard_message_ids, total_raised, scoreboard_message_id, backup_meta
     global current_count, last_user_id, active_counting_channel, table_channel_id, table_message_id
+    global raid_mode, automod_settings
 
     d = {}
     for name in COLLECTIONS:
@@ -541,6 +546,8 @@ async def load_data():
         purchase_processed_ids[label] = [i for i in purchase_processed_ids[label] if i not in ("0", "", "None")]
     total_raised = st.get("total_raised", {}).get("value", 0)
     backup_meta = st.get("backup", {"last": None})
+    raid_mode = st.get("raid_mode", {"until": 0})
+    automod_settings = st.get("automod", {"mode": "on", "rules": {}})
     store.ready = True
 
 
@@ -921,6 +928,8 @@ async def resolve_roblox_user(identifier: str):
 
 async def assign_roblox_role(discord_user_id: int, roblox_id: str, roblox_username: str):
     global roblox_links
+    if str(discord_user_id) in quarantined_users:
+        return
 
     for uid, data in roblox_links.items():
         if data.get("roblox_id") == roblox_id and int(uid) != discord_user_id:
@@ -1036,8 +1045,8 @@ USAGES = {
     "mute": "@user (raison)",
     "tempmute": "@user <10m, 2h ou 7d> (raison)",
     "unmute": "@user",
-    "safe": "@user",
-    "removesafe": "@user",
+    "safe": "<@user ou ID>",
+    "removesafe": "<@user ou ID>",
     "TicketCreatingChannel": "[category_id] [logs_id] [Message] [InsideMessage] [channel_id]  (avec les crochets)",
     "AddTableLine": "@user <valeur> <profession>",
     "SetTableValue": "@user <valeur>",
@@ -1058,6 +1067,9 @@ USAGES = {
     "ship": "@user1 @user2",
     "tictactoe": "@user",
     "BackupRestore": "<numéro affiché par BackupList>",
+    "quarantine": "(@user) (raison)  — sans argument : liste",
+    "raidmode": "(on/off) (minutes)",
+    "automod": "(on/test/off) ou (spam/links/invites/mentions) (on/off)",
     # arguments facultatifs
     "invites": "(@user)", "roll": "(nombre de faces)", "rank": "(@user)", "streak": "(@user)",
     "howgay": "(@user)", "profile": "(@user ou pseudo)", "RobuxDonatedProfile": "(@user ou pseudo)",
@@ -1067,6 +1079,7 @@ OWNER_COMMANDS = {
     'AddTableLine', 'SetTableValue', 'RemoveTableValue', 'GetTableUserValue', 'SetTotalRaised',
     'RemoveTopBoardRobux', 'AdjustInviteBalance', 'ResetInviteFlag', 'backup', 'COMMANDSON',
     'status', 'BackupNow', 'BackupList', 'BackupRestore', 'TestError',
+    'quarantine', 'raidmode', 'automod',
 }
 PERMISSION_NAMES = {
     "administrator": "Administrateur", "ban_members": "Bannir des membres", "kick_members": "Expulser des membres",
@@ -1265,7 +1278,7 @@ STATUS_CHANNELS = {
     "scoreboard donations": DONATION_SCOREBOARD_CHANNEL_ID, "règlement": VERIFY_CHANNEL_ID,
     "vérif Roblox": ROBLOX_VERIFY_CHANNEL_ID, "historique vérif": VERIF_HISTORY_LOG_CHANNEL_ID,
     "arrivées invitations": INVITE_ARRIVAL_CHANNEL_ID, "départs invitations": INVITE_DEPART_CHANNEL_ID,
-    "cashouts": INVITE_CASHOUT_CHANNEL_ID, "warns": WARN_DISPLAY_CHANNEL_ID, "bans": BAN_LOG_CHANNEL_ID,
+    "automod": AUTOMOD_LOG_CHANNEL_ID, "cashouts": INVITE_CASHOUT_CHANNEL_ID, "warns": WARN_DISPLAY_CHANNEL_ID, "bans": BAN_LOG_CHANNEL_ID,
     "kicks": KICK_LOG_CHANNEL_ID, "mutes": MUTE_LOG_CHANNEL_ID, "tempbans": TEMPBAN_LOG_CHANNEL_ID,
     "tempmutes": TEMPMUTE_LOG_CHANNEL_ID, "membres": MEMBER_LOG_CHANNEL_ID, "messages": MESSAGES_LOG_CHANNEL_ID,
     "actions admin": ADMIN_ACTIONS_LOG_CHANNEL_ID, "actions manuelles": MANUAL_LOG_CHANNEL_ID,
@@ -1282,7 +1295,7 @@ STATUS_ROLES = {
 STATUS_PERMISSIONS = {
     "manage_roles": "Gérer les rôles", "manage_channels": "Gérer les salons", "manage_messages": "Gérer les messages",
     "ban_members": "Bannir", "kick_members": "Expulser", "manage_guild": "Gérer le serveur",
-    "view_audit_log": "Voir les logs du serveur",
+    "view_audit_log": "Voir les logs du serveur", "manage_webhooks": "Gérer les webhooks",
 }
 BOT_STARTED_AT = time.time()
 
@@ -1405,6 +1418,13 @@ async def status(ctx):
         value=f"❌ Arrêtées : {', '.join(stopped)}"[:1000] if stopped else f"✅ {len(ALL_LOOPS)} actives",
         inline=True)
 
+    modes = {"on": "✅ Automod actif", "test": "🧪 Automod en test", "off": "❌ Automod désactivé"}
+    raid_text = f"🛡️ **Mode raid actif**, fin {ago(raid_mode['until'])}" if raid_mode_active() else "✅ Pas de raid en cours"
+    embed.add_field(
+        name="🛡️ Protection",
+        value=f"{raid_text}\n{modes[automod_settings['mode']]}\nEn quarantaine : {len(quarantined_users)} · Liste blanche : {len(safe_users)}",
+        inline=False)
+
     guild = bot.get_guild(MAIN_SERVER_ID)
     found = server_problems(guild) if guild else ["Serveur principal introuvable"]
     problems += len(found)
@@ -1491,6 +1511,16 @@ async def lift_mute(member: discord.Member, reason: str):
     key = f"{guild.id}:{member.id}"
     was_muted = key in mutes_data or (muted_role is not None and muted_role in member.roles)
     give_back = was_muted and had_verified_before_mute(member)
+    if str(member.id) in quarantined_users:
+        # En quarantaine : Membre sera rendu avec les autres rôles, pas maintenant
+        if give_back and ROLE_VERIFIED_ID not in quarantined_users[str(member.id)]:
+            quarantined_users[str(member.id)].append(ROLE_VERIFIED_ID)
+        mutes_data.pop(key, None)
+        tempmute_data.pop(key, None)
+        if muted_role and muted_role in member.roles:
+            await member.remove_roles(muted_role, reason=reason)
+        await store.sync("mutes", "tempmutes", "quarantine")
+        return
     # Membre est rendu en premier : si la suite échoue, un nouvel essai reste possible
     if give_back and verified_role and verified_role not in member.roles:
         await member.add_roles(verified_role, reason=reason)
@@ -1649,6 +1679,7 @@ async def apply_bigwarn_sanction(member: discord.Member, big_warn_level: int, re
             entry["big_warns"] = 0
             await save_warn_data()
 
+        await track_action(guild, moderator.id, "sanctions")
         return "🔨 **Ban temporaire de 31 jours** appliqué (Big Warn 3/3). Le cycle de warns a été réinitialisé."
 
     return None
@@ -2078,7 +2109,7 @@ async def check_level_up(guild, member, old_level: int, new_level: int):
             )
 
 async def check_invite_role_up(guild, inviter_id: int, old_count: int, new_count: int):
-    if new_count <= old_count:
+    if new_count <= old_count or in_quarantine(inviter_id):
         return
 
     member = guild.get_member(inviter_id)
@@ -2214,99 +2245,403 @@ async def refresh_scoreboard():
 # ANTI-RAID
 # ==========================================
 
-async def quarantine_user(guild, member, silent: bool = False):
-    if member.id == OWNER_ID:
-        return
+RAID_RULES = {
+    # limit actions en window secondes par la même personne => quarantaine
+    "suppressions": {"limit": RAID_THRESHOLD, "window": RAID_WINDOW, "label": "suppressions de salons ou de rôles"},
+    "sanctions":    {"limit": 5, "window": 180, "label": "bans ou kicks en masse"},
+    "webhooks":     {"limit": 3, "window": 600, "label": "créations de webhooks"},
+    "bots":         {"limit": 2, "window": 600, "label": "ajouts de bots non autorisés"},
+}
+PRUNE_LIMIT = 5                 # membres expulsés d'un coup (purge Discord) => quarantaine
+JOIN_RAID_LIMIT = 10            # arrivées...
+JOIN_RAID_WINDOW = 60           # ...en autant de secondes => alerte
+JOIN_RAID_AUTO = False          # True : active aussi le mode raid tout seul. False : alerte seulement
+JOIN_ALERT_DELAY = 600          # au plus une alerte toutes les 10 minutes
+RAID_MODE_MINUTES = 15          # durée du mode raid automatique
+RAID_MIN_ACCOUNT_DAYS = 7       # pendant le mode raid, les comptes plus jeunes sont expulsés
+DANGEROUS_PERMISSIONS = ("administrator", "manage_guild", "manage_roles", "manage_channels",
+                         "manage_webhooks", "ban_members", "kick_members")
 
-    user_id = str(member.id)
-    roles_avant = [r.id for r in member.roles if r != guild.default_role]
-    quarantined_users[user_id] = roles_avant
-    await store.sync("quarantine")
+action_tracker = {}             # {(guild_id, user_id, règle): [timestamps]}
+recent_webhooks = {}            # {(guild_id, user_id): [webhook_id]}
+webhook_everyone = {}           # {webhook_id: [timestamps]}
+quarantine_in_progress = set()
+join_alert = {"at": 0}
+join_tracker = []               # [(timestamp, user_id, âge du compte en jours)]
 
-    role_backup_chan = bot.get_channel(ROLE_BACKUP_CHANNEL_ID)
-    if role_backup_chan:
-        roles_str = ",".join(str(r) for r in roles_avant) if roles_avant else "aucun"
-        embed = discord.Embed(
-            title="💾 Sauvegarde de rôles",
-            color=discord.Color.orange() if not silent else discord.Color.red(),
-            description=(
-                f"**Utilisateur** : {member.mention} (`{member.id}`)\n"
-                f"**Rôles sauvegardés** : {len(roles_avant)}\n"
-                f"**Raison** : {'Mise en quarantaine manuelle' if silent else 'Anti-raid automatique'}"
-            )
-        )
-        await role_backup_chan.send(
-            content=f"ROLE_BACKUP|{guild.id}|{member.id}|{roles_str}",
-            embed=embed,
-            view=RestoreRolesView(guild.id, member.id)
-        )
 
+def is_trusted(guild, user_id) -> bool:
+    """Le bot, le propriétaire et la liste blanche ne sont jamais sanctionnés automatiquement."""
+    return user_id in (bot.user.id, OWNER_ID, guild.owner_id) or user_id in safe_users
+
+
+def in_quarantine(user_id) -> bool:
+    return str(user_id) in quarantined_users
+
+
+async def raid_alert(text: str, ping: bool = False):
+    chan = bot.get_channel(RAID_LOG_CHANNEL_ID) or bot.get_channel(LOG_CHANNEL_ID)
+    if chan:
+        try:
+            await chan.send((f"<@{OWNER_ID}> " if ping else "") + text[:1900])
+        except discord.HTTPException:
+            pass
+
+
+def quarantine_roles(guild, member) -> list:
+    """Rôles autorisés en quarantaine : Raider, et ceux gérés par Discord (impossibles à retirer)."""
     raider_role = guild.get_role(RAIDER_ROLE_ID)
-    try:
-        new_roles = [raider_role] if raider_role else []
-        await member.edit(roles=new_roles, reason="Quarantaine" if silent else "Anti-Raid : suppressions en masse détectées")
-    except:
-        pass
+    roles = [r for r in member.roles if r.managed]
+    return roles + ([raider_role] if raider_role else [])
 
+
+async def block_channels(guild, member, reason: str):
     for channel in guild.channels:
         try:
             await channel.set_permissions(
-                member,
-                send_messages=False,
-                read_messages=False,
-                manage_channels=False,
-                manage_roles=False,
-                reason="Quarantaine manuelle" if silent else "Anti-Raid"
-            )
-        except:
+                member, send_messages=False, read_messages=False,
+                manage_channels=False, manage_roles=False, reason=reason)
+        except Exception:
             pass
 
-    if not silent:
+
+async def quarantine_user(guild, member, reason: str = "anti-raid automatique", manual: bool = False) -> bool:
+    """Retire tous les rôles (sauvegardés), donne Raider et coupe l'accès aux salons. True si c'est fait."""
+    if is_trusted(guild, member.id) or str(member.id) in quarantine_in_progress:
+        return False
+    uid = str(member.id)
+    quarantine_in_progress.add(uid)
+    try:
+        # Les rôles sauvegardés ne sont jamais écrasés par ceux d'une personne déjà en quarantaine
+        already = uid in quarantined_users
+        if not already:
+            quarantined_users[uid] = [
+                r.id for r in member.roles
+                if r != guild.default_role and not r.managed and r.id != RAIDER_ROLE_ID
+            ]
+        saved = quarantined_users[uid]
+        failure = None
+        try:
+            await member.edit(roles=quarantine_roles(guild, member), reason=f"Quarantaine : {reason}"[:500])
+        except Exception as e:
+            failure = e
+        await store.sync("quarantine")
+
+        # Le rôle d'un bot ne peut pas lui être retiré : s'il reste dangereux, on l'expulse
+        kicked = False
+        if member.bot and any(getattr(r.permissions, p) for r in member.roles if r.managed or failure
+                              for p in DANGEROUS_PERMISSIONS):
+            try:
+                await guild.kick(member, reason=f"Quarantaine d'un bot : {reason}"[:500])
+                kicked, failure = True, None
+            except Exception as e:
+                failure = e
+
+        role_backup_chan = bot.get_channel(ROLE_BACKUP_CHANNEL_ID)
+        if role_backup_chan and not already:
+            embed = discord.Embed(
+                title="💾 Sauvegarde de rôles",
+                color=discord.Color.red() if manual else discord.Color.orange(),
+                description=(
+                    f"**Utilisateur** : {member.mention} (`{member.id}`)\n"
+                    f"**Rôles sauvegardés** : {len(saved)}\n"
+                    f"**Raison** : {reason}\n"
+                    f"*La personne doit être sur le serveur pour récupérer ses rôles.*"
+                )
+            )
+            await role_backup_chan.send(
+                content=f"ROLE_BACKUP|{guild.id}|{member.id}|{','.join(map(str, saved[:60])) or 'aucun'}",
+                embed=embed,
+                view=RestoreRolesView(guild.id, member.id)
+            )
+
         tag = "🤖 **BOT**" if member.bot else "👤 **Utilisateur**"
-        raid_log_chan = bot.get_channel(RAID_LOG_CHANNEL_ID)
-        if raid_log_chan:
-            await raid_log_chan.send(
-                f"🚨 **TENTATIVE DE RAID DÉTECTÉE**\n"
+        if failure:
+            await raid_alert(
+                f"🆘 **QUARANTAINE INCOMPLÈTE** : {member.mention} (`{member.id}`) — {reason}\n"
+                f"Je n'ai pas pu retirer ses rôles : le mien est trop bas, ou il me manque une permission. "
+                f"**Retire-les à la main tout de suite.**", ping=True)
+        else:
+            await raid_alert(
+                f"{'🔒 **Quarantaine manuelle**' if manual else '🚨 **TENTATIVE DE RAID DÉTECTÉE**'}\n"
                 f"{tag} : {member.mention} (`{member.id}`)\n"
-                f"Rôles retirés : {len(roles_avant)}\n"
-                f"Accès à tous les salons révoqué.\n"
-                f"Utilisez le bouton dans <#{ROLE_BACKUP_CHANNEL_ID}> pour restaurer les rôles."
-            )
-        log_chan = bot.get_channel(LOG_CHANNEL_ID)
-        if log_chan:
-            await log_chan.send(
-                f"🚨 **ANTI-RAID** : {member.mention} (`{member.id}`) mis en quarantaine ({tag})."
-            )
-    else:
-        log_chan = bot.get_channel(LOG_CHANNEL_ID)
-        if log_chan:
-            await log_chan.send(
-                f"🔒 **Quarantaine manuelle** : {member.mention} (`{member.id}`) — rôles retirés, accès révoqué."
-            )
+                f"Raison : {reason}\n"
+                + ("Bot expulsé du serveur." if kicked else
+                   f"Rôles retirés : {len(saved)} — accès aux salons révoqué.\n"
+                   f"Bouton de restauration dans <#{ROLE_BACKUP_CHANNEL_ID}>."), ping=not manual)
+        if not kicked:
+            await block_channels(guild, member, f"Quarantaine : {reason}"[:500])
+        return failure is None
+    finally:
+        quarantine_in_progress.discard(uid)
 
-async def track_deletion(guild, user, dtype):
-    if user.id == OWNER_ID or user.id in safe_users:
+
+async def quarantine_by_id(guild, user_id: int, reason: str):
+    """Met en quarantaine même si la personne a déjà quitté le serveur (appliquée à son retour)."""
+    if is_trusted(guild, user_id):
         return
+    member = guild.get_member(user_id)
+    if not member:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.NotFound:
+            if not in_quarantine(user_id):
+                quarantined_users[str(user_id)] = []
+                await store.sync("quarantine")
+                await raid_alert(f"🚨 **RAID** : <@{user_id}> (`{user_id}`) — {reason}\n"
+                                 f"Déjà parti(e) du serveur : quarantaine appliquée s'il/elle revient.", ping=True)
+            return
+        except discord.HTTPException:
+            return
+    await quarantine_user(guild, member, reason)
 
+
+async def track_action(guild, user_id: int, kind: str) -> bool:
+    """Compte une action sensible. True si elle déclenche la quarantaine de son auteur."""
+    if is_trusted(guild, user_id):
+        return False
+    rule, now = RAID_RULES[kind], time.time()
+    key = (guild.id, user_id, kind)
+    recent = [t for t in action_tracker.get(key, []) if now - t < rule["window"]] + [now]
+    action_tracker[key] = recent
+    if len(recent) < rule["limit"]:
+        return False
+    action_tracker.pop(key, None)
+    await quarantine_by_id(guild, user_id, f"{rule['label']} ({rule['limit']} en moins de {max(1, rule['window'] // 60)} min)")
+    return True
+
+
+async def enforce_quarantine(before, after):
+    """Quelqu'un (ou un autre bot) a changé les rôles d'une personne en quarantaine : on les retire."""
+    guild = after.guild
+    allowed = {r.id for r in quarantine_roles(guild, after)} | {guild.default_role.id}
+    extra = [r for r in after.roles if r.id not in allowed]
+    raider_role = guild.get_role(RAIDER_ROLE_ID)
+    if not extra and (raider_role is None or raider_role in after.roles):
+        return
+    await asyncio.sleep(1)
+    author_id = None
+    try:
+        async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.member_role_update):
+            if entry.target and entry.target.id == after.id and time.time() - entry.created_at.timestamp() < 15:
+                author_id = entry.user_id
+                break
+    except Exception:
+        pass
+    if author_id in (OWNER_ID, bot.user.id) or not in_quarantine(after.id):
+        return
+    try:
+        await after.edit(roles=quarantine_roles(guild, after), reason="Quarantaine maintenue")
+        who = f"<@{author_id}>" if author_id else "quelqu'un"
+        await raid_alert(f"🔒 **Quarantaine maintenue** : {who} a modifié les rôles de {after.mention} (`{after.id}`). "
+                         f"Rôles retirés : {', '.join(r.name for r in extra) or 'aucun'}. "
+                         f"Pour le/la libérer : `{COMMAND_PREFIX}safe` ou le bouton dans <#{ROLE_BACKUP_CHANNEL_ID}>.")
+    except Exception as e:
+        await raid_alert(f"🆘 **Quarantaine** : impossible de remettre {after.mention} en quarantaine (`{type(e).__name__}`).", ping=True)
+
+
+async def release_quarantine(guild, user_id: int, reason: str, fallback_roles=()):
+    """
+    Rend ses rôles à une personne en quarantaine. Elle DOIT être sur le serveur : sinon rien ne change
+    et ses rôles restent sauvegardés. Retourne (réussi, message).
+    """
+    try:
+        member = await guild.fetch_member(user_id)      # vérification réelle, pas le cache
+    except discord.NotFound:
+        return False, ("❌ Cette personne n'est pas sur le serveur : impossible de lui rendre ses rôles.\n"
+                       "Ils restent sauvegardés, réessaie quand elle sera revenue.")
+    except discord.HTTPException:
+        return False, "⚠️ Discord ne répond pas, réessaie dans un instant."
+
+    uid = str(user_id)
+    recorded = uid in quarantined_users
+    if not recorded and not any(r.id == RAIDER_ROLE_ID for r in member.roles):
+        return False, "ℹ️ Cette personne n'est pas en quarantaine."
+    saved = list(quarantined_users[uid]) if recorded else list(fallback_roles)
+
+    # Le mute est géré à part : terminé pendant la quarantaine => Membre ; encore actif => Muted
+    ids = [i for i in saved if i not in (MUTED_ROLE_ID, RAIDER_ROLE_ID)]
+    mute = mutes_data.get(f"{guild.id}:{user_id}")
+    if mute is not None:
+        if ROLE_VERIFIED_ID in ids:
+            ids.remove(ROLE_VERIFIED_ID)
+            mute["had_verified"] = True
+        ids.append(MUTED_ROLE_ID)
+    if not set(ids) & {ROLE_VERIFIED_ID, ROLE_ROBLOX_LINKED_ID, ROLE_UNVERIFIED_ID, MUTED_ROLE_ID} and not member.bot:
+        ids.append(ROLE_UNVERIFIED_ID)      # doit pouvoir passer la vérification
+
+    give, refused = [], []
+    for rid in dict.fromkeys(ids):
+        role = guild.get_role(rid)
+        if role is None or role.managed or role == guild.default_role:
+            continue
+        (give if role < guild.me.top_role else refused).append(role)
+
+    quarantined_users.pop(uid, None)        # avant l'ajout des rôles, sinon ils seraient retirés aussitôt
+    try:
+        await member.edit(roles=[r for r in member.roles if r.managed] + give, reason=reason[:500])
+    except Exception as e:
+        if recorded:
+            quarantined_users[uid] = saved
+        return False, f"❌ Impossible de rendre les rôles (`{type(e).__name__}`) : vérifie que mon rôle est assez haut."
+    await store.sync("quarantine", "mutes")
+
+    for channel in guild.channels:
+        try:
+            overwrite = channel.overwrites_for(member)
+            if overwrite.send_messages is False or overwrite.read_messages is False:
+                await channel.set_permissions(member, overwrite=None)
+        except Exception:
+            pass
+
+    text = f"✅ {member.mention} est sorti(e) de quarantaine ({len(give)} rôle(s) rendu(s))."
+    if refused:
+        text += f"\n⚠️ Rôles au-dessus du mien, à rendre à la main : {', '.join(r.name for r in refused)}."
+    await raid_alert(f"🔓 {text}\nPar : {reason}")
+    return True, text
+
+# ==========================================
+# ANTI-RAID — LOGS DU SERVEUR EN DIRECT
+# ==========================================
+
+async def handle_webhook_created(guild, actor_id: int, webhook_id: int):
+    if is_trusted(guild, actor_id):
+        return
+    key = (guild.id, actor_id)
+    recent_webhooks[key] = (recent_webhooks.get(key, []) + [webhook_id])[-20:]
+    actor = guild.get_member(actor_id)
+    await raid_alert(f"🪝 **Webhook créé** par <@{actor_id}> (`{actor_id}`). Vérifie que c'est normal.")
+    if actor and actor.bot:
+        return      # beaucoup de bots créent des webhooks normalement : alerte seulement
+    if await track_action(guild, actor_id, "webhooks"):
+        removed = 0
+        try:
+            for hook in await guild.webhooks():
+                if hook.id in recent_webhooks.get(key, []):
+                    await hook.delete(reason="Anti-raid : webhooks en masse")
+                    removed += 1
+        except Exception:
+            pass
+        recent_webhooks.pop(key, None)
+        await raid_alert(f"🪝 {removed} webhook(s) créé(s) par <@{actor_id}> supprimé(s).")
+
+
+async def handle_bot_added(guild, actor_id: int, bot_id: int):
+    if is_trusted(guild, actor_id) or bot_id in safe_users:
+        return
+    kicked = False
+    for wait in (0, 2, 5):      # le bot peut mettre un instant à apparaître
+        await asyncio.sleep(wait)
+        try:
+            await guild.kick(discord.Object(bot_id), reason="Anti-raid : bot ajouté sans autorisation du propriétaire")
+            kicked = True
+            break
+        except discord.HTTPException:
+            continue
+    await raid_alert(
+        f"🤖 **Bot ajouté sans autorisation** : <@{bot_id}> (`{bot_id}`) par <@{actor_id}> (`{actor_id}`).\n"
+        + ("Il a été expulsé. Pour l'accepter, ajoute-le toi-même." if kicked else
+           "🆘 Je n'ai pas pu l'expulser : **fais-le à la main.**"), ping=True)
+    await track_action(guild, actor_id, "bots")
+
+
+@bot.event
+async def on_audit_log_entry_create(entry):
+    guild, actor_id, action = entry.guild, entry.user_id, entry.action
+    if actor_id is None or actor_id == bot.user.id:
+        return      # les commandes du bot sont comptées au nom de la personne qui les tape
+    A = discord.AuditLogAction
+    if action in (A.channel_delete, A.role_delete):
+        await track_action(guild, actor_id, "suppressions")
+    elif action in (A.ban, A.kick):
+        await track_action(guild, actor_id, "sanctions")
+    elif action == A.member_prune:
+        removed = getattr(entry.extra, "members_removed", 0) or 0
+        if removed >= PRUNE_LIMIT:
+            await quarantine_by_id(guild, actor_id, f"purge de {removed} membres")
+    elif action == A.webhook_create and entry.target:
+        await handle_webhook_created(guild, actor_id, entry.target.id)
+    elif action == A.bot_add and entry.target:
+        await handle_bot_added(guild, actor_id, entry.target.id)
+
+# ==========================================
+# ANTI-RAID — ARRIVÉES MASSIVES (MODE RAID)
+# ==========================================
+
+def raid_mode_active() -> bool:
+    return time.time() < raid_mode.get("until", 0)
+
+
+async def start_raid_mode(minutes: int, reason: str):
+    raid_mode["until"] = time.time() + minutes * 60
+    await store.sync("state")
+    await raid_alert(
+        f"🛡️ **MODE RAID ACTIVÉ** pour {minutes} min — {reason}\n"
+        f"• comptes de moins de {RAID_MIN_ACCOUNT_DAYS} jours expulsés à l'arrivée\n"
+        f"• vérification suspendue\n• invitations non rémunérées\n"
+        f"Pour l'arrêter : `{COMMAND_PREFIX}raidmode off`", ping=True)
+
+
+async def raid_kick(member):
+    try:
+        await member.send(
+            f"🛡️ **{member.guild.name}** subit une vague d'arrivées. Ton compte étant récent, tu ne peux pas "
+            f"rejoindre pour le moment. Réessaie dans environ une heure.")
+    except Exception:
+        pass
+    try:
+        await member.kick(reason="Mode raid : compte récent")
+        await raid_alert(f"👢 Mode raid : {member} (`{member.id}`) expulsé (compte trop récent).")
+        return True
+    except Exception as e:
+        await raid_alert(f"⚠️ Mode raid : impossible d'expulser {member.mention} (`{type(e).__name__}`).")
+        return False
+
+
+async def register_join(member, age_days: int):
+    """Signale une vague d'arrivées (et active le mode raid si JOIN_RAID_AUTO)."""
+    if member.guild.id != MAIN_SERVER_ID:
+        return
     now = time.time()
-    gid = str(guild.id)
-    uid = str(user.id)
+    join_tracker.append((now, member.id, age_days))
+    join_tracker[:] = [j for j in join_tracker if now - j[0] < JOIN_RAID_WINDOW]
+    if len(join_tracker) < JOIN_RAID_LIMIT:
+        return
+    if raid_mode_active():
+        if raid_mode["until"] < now + RAID_MODE_MINUTES * 60 - 60:
+            raid_mode["until"] = now + RAID_MODE_MINUTES * 60
+            await store.sync("state")
+        return
+    if not JOIN_RAID_AUTO:
+        if now - join_alert["at"] >= JOIN_ALERT_DELAY:
+            join_alert["at"] = now
+            await raid_alert(f"👥 **Vague d'arrivées** : {len(join_tracker)} en moins de {JOIN_RAID_WINDOW} s. Rien n'a été bloqué. "
+                             f"Si c'est un raid : `{COMMAND_PREFIX}raidmode on`.")
+        return
+    wave = list(join_tracker)
+    raid_mode["until"] = now + RAID_MODE_MINUTES * 60      # tout de suite, avant toute attente
+    await start_raid_mode(RAID_MODE_MINUTES, f"{len(wave)} arrivées en moins de {JOIN_RAID_WINDOW} s")
+    inviters = {}
+    for _, uid, _ in wave:
+        who = invite_data.get("invited_by", {}).get(str(uid))
+        if who:
+            inviters[who] = inviters.get(who, 0) + 1
+    if inviters:
+        top = sorted(inviters.items(), key=lambda x: -x[1])[:5]
+        await raid_alert("Inviteurs de la vague : " + ", ".join(f"<@{i}> ({n})" for i, n in top) +
+                         f"\nSoldes à corriger si besoin : `{COMMAND_PREFIX}AdjustInviteBalance`.")
+    for _, uid, age in wave:
+        target = member.guild.get_member(uid)
+        if target and uid != member.id and age < RAID_MIN_ACCOUNT_DAYS and not is_trusted(member.guild, uid):
+            await raid_kick(target)
 
-    if gid not in deletion_tracker:
-        deletion_tracker[gid] = {}
-    if uid not in deletion_tracker[gid]:
-        deletion_tracker[gid][uid] = {"channels": [], "roles": []}
 
-    tracker = deletion_tracker[gid][uid]
-    tracker[dtype] = [t for t in tracker[dtype] if now - t < RAID_WINDOW]
-    tracker[dtype].append(now)
-
-    total = len(tracker["channels"]) + len(tracker["roles"])
-    if total >= RAID_THRESHOLD:
-        deletion_tracker[gid][uid] = {"channels": [], "roles": []}
-        member = guild.get_member(user.id)
-        if member:
-            await quarantine_user(guild, member)
+@tasks.loop(seconds=30)
+async def check_raid_mode():
+    if raid_mode.get("until") and not raid_mode_active():
+        raid_mode["until"] = 0
+        await store.sync("state")
+        await raid_alert("✅ **Mode raid terminé** : la vérification et les invitations fonctionnent de nouveau.")
 
 # ==========================================
 # VIEWS — RESTAURATION DE RÔLES (anti-raid)
@@ -2327,78 +2662,27 @@ class RestoreRolesView(discord.ui.View):
         if interaction.user.id != OWNER_ID:
             return await interaction.response.send_message("❌ Réservé au propriétaire.", ephemeral=True)
 
-        custom_id = interaction.data["custom_id"]
-        parts = custom_id.split(":")
+        parts = interaction.data["custom_id"].split(":")
         if len(parts) < 3:
             return await interaction.response.send_message("❌ Données invalides.", ephemeral=True)
-
-        guild_id = int(parts[1])
-        user_id = int(parts[2])
-        guild = bot.get_guild(guild_id)
+        guild = bot.get_guild(int(parts[1]))
         if not guild:
             return await interaction.response.send_message("❌ Serveur introuvable.", ephemeral=True)
 
-        member = guild.get_member(user_id)
-        if not member:
+        # Anciens messages (avant l'enregistrement dans MongoDB) : rôles écrits dans le message
+        fallback = []
+        p = (interaction.message.content or "").strip().split("|")
+        if p[0] == "ROLE_BACKUP" and len(p) >= 4:
+            fallback = [int(r) for r in p[3].split(",") if r.strip().isdigit()]
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        done, text = await release_quarantine(guild, int(parts[2]), f"restauration par {interaction.user}", fallback)
+        if done:
             try:
-                member = await guild.fetch_member(user_id)
-            except:
-                return await interaction.response.send_message(
-                    "❌ Membre introuvable (il a peut-être quitté le serveur).", ephemeral=True
-                )
-
-        found_roles = []
-        msg_content = interaction.message.content or ""
-        if msg_content.startswith("ROLE_BACKUP|"):
-            p = msg_content.strip().split("|")
-            if len(p) >= 4 and p[3] and p[3] != "aucun":
-                for rid in p[3].split(","):
-                    rid = rid.strip()
-                    if rid.isdigit():
-                        role = guild.get_role(int(rid))
-                        if role:
-                            found_roles.append(role)
-
-        if not found_roles:
-            for rid in quarantined_users.get(str(user_id), []):
-                role = guild.get_role(rid)
-                if role:
-                    found_roles.append(role)
-
-        try:
-            await member.edit(roles=found_roles, reason=f"Restauration par {interaction.user}")
-        except Exception as e:
-            return await interaction.response.send_message(f"❌ Erreur restauration rôles : {e}", ephemeral=True)
-
-        for channel in guild.channels:
-            try:
-                overwrite = channel.overwrites_for(member)
-                if overwrite.send_messages is False or overwrite.read_messages is False:
-                    await channel.set_permissions(member, overwrite=None)
-            except:
+                await interaction.message.edit(view=None)
+            except Exception:
                 pass
-
-        quarantined_users.pop(str(user_id), None)
-        await store.sync("quarantine")
-
-        raid_log_chan = bot.get_channel(RAID_LOG_CHANNEL_ID)
-        if raid_log_chan:
-            roles_names = ", ".join(r.name for r in found_roles) or "aucun"
-            await raid_log_chan.send(
-                f"✅ **Rôles restaurés** : {member.mention} (`{member.id}`)\n"
-                f"Par : {interaction.user.mention}\n"
-                f"Rôles : {roles_names}"
-            )
-
-        try:
-            await interaction.message.edit(view=None)
-        except:
-            pass
-
-        await interaction.response.send_message(
-            f"✅ Rôles restaurés pour {member.mention} ({len(found_roles)} rôle(s)).",
-            ephemeral=True
-        )
+        await interaction.followup.send(text, ephemeral=True)
 
 # ==========================================
 # VIEWS — VÉRIFICATION & GIVEAWAY
@@ -2410,6 +2694,11 @@ class VerifyView(discord.ui.View):
 
     @discord.ui.button(label="J'ai lu le règlement ✅", style=discord.ButtonStyle.success, custom_id="verify_user")
     async def verify(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if in_quarantine(interaction.user.id):
+            return await interaction.response.send_message("🔒 Tu es en quarantaine : contacte le propriétaire du serveur.", ephemeral=True)
+        if raid_mode_active():
+            return await interaction.response.send_message(
+                "🛡️ La vérification est suspendue quelques minutes (trop d'arrivées d'un coup). Réessaie un peu plus tard.", ephemeral=True)
         linked_role     = interaction.guild.get_role(ROLE_ROBLOX_LINKED_ID)
         verified_role   = interaction.guild.get_role(ROLE_VERIFIED_ID)
         unverified_role = interaction.guild.get_role(ROLE_UNVERIFIED_ID)
@@ -2456,6 +2745,11 @@ class RobloxVerifyView(discord.ui.View):
 
     @discord.ui.button(label="Lier mon compte Roblox 🎮", style=discord.ButtonStyle.blurple, custom_id="roblox_link_btn")
     async def roblox_link(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if in_quarantine(interaction.user.id):
+            return await interaction.response.send_message("🔒 Tu es en quarantaine : contacte le propriétaire du serveur.", ephemeral=True)
+        if raid_mode_active():
+            return await interaction.response.send_message(
+                "🛡️ La vérification est suspendue quelques minutes (trop d'arrivées d'un coup). Réessaie un peu plus tard.", ephemeral=True)
         linked_role   = interaction.guild.get_role(ROLE_ROBLOX_LINKED_ID)
         verified_role = interaction.guild.get_role(ROLE_VERIFIED_ID)
 
@@ -2852,7 +3146,11 @@ async def check_tempmutes():
                     try:
                         member = await guild.fetch_member(info["user_id"])
                     except discord.NotFound:      # parti du serveur : le mute est terminé
-                        mutes_data.pop(key, None)
+                        record = mutes_data.pop(key, None)
+                        saved = quarantined_users.get(str(info["user_id"]))
+                        if saved is not None and record and record.get("had_verified") and ROLE_VERIFIED_ID not in saved:
+                            saved.append(ROLE_VERIFIED_ID)
+                            await store.sync("quarantine")
                         to_remove.append(key)
                         continue
                     except discord.HTTPException:
@@ -3216,6 +3514,8 @@ async def on_ready():
         check_group_purchases.start()
     if not update_total_raised_counter.is_running():
         update_total_raised_counter.start()
+    if not check_raid_mode.is_running():
+        check_raid_mode.start()
 
     await send_log(f"✅ **Botixirya** prêt (version : {BOT_VERSION}). Score : `{current_count}` | Configs tickets : `{len(ticket_configs)}`")
 
@@ -3226,33 +3526,43 @@ async def on_message(message):
         return
 
     has_everyone = message.mention_everyone or "@everyone" in message.content or "@here" in message.content
-    if has_everyone and message.author.id != OWNER_ID and message.author.id not in safe_users:
-        member = message.author
-        gid = str(message.guild.id)
-        uid = str(member.id)
+    if has_everyone and not is_trusted(message.guild, message.author.id):
         now = time.time()
-
-        if gid not in everyone_tracker:
-            everyone_tracker[gid] = {}
-        if uid not in everyone_tracker[gid]:
-            everyone_tracker[gid][uid] = []
-
-        everyone_tracker[gid][uid] = [t for t in everyone_tracker[gid][uid] if now - t < RAID_WINDOW]
-        everyone_tracker[gid][uid].append(now)
-
         try:
             await message.delete()
-        except:
+        except Exception:
             pass
 
-        if len(everyone_tracker[gid][uid]) >= 4:
-            everyone_tracker[gid][uid] = []
-            await quarantine_user(message.guild, member)
+        if message.webhook_id:
+            hits = [t for t in webhook_everyone.get(message.webhook_id, []) if now - t < RAID_WINDOW] + [now]
+            webhook_everyone[message.webhook_id] = hits
+            if len(hits) >= 2:
+                webhook_everyone.pop(message.webhook_id, None)
+                try:
+                    for hook in await message.guild.webhooks():
+                        if hook.id == message.webhook_id:
+                            await hook.delete(reason="Anti-raid : @everyone répétés")
+                            await raid_alert(f"🪝 **Webhook supprimé** (`{hook.name}`) : @everyone répétés dans {message.channel.mention}.", ping=True)
+                except Exception:
+                    await raid_alert(f"🆘 Un webhook envoie des @everyone dans {message.channel.mention} et je ne peux pas le supprimer.", ping=True)
             return
+
+        gid, uid = str(message.guild.id), str(message.author.id)
+        hits = [t for t in everyone_tracker.setdefault(gid, {}).get(uid, []) if now - t < RAID_WINDOW] + [now]
+        everyone_tracker[gid][uid] = hits
+        if len(hits) >= 4:
+            everyone_tracker[gid][uid] = []
+            await quarantine_by_id(message.guild, message.author.id, "mentions @everyone répétées")
+        return
+
+    if message.webhook_id:
+        return
+    if await automod_check(message):
+        return
 
     member = message.author
     verified_role = message.guild.get_role(ROLE_VERIFIED_ID)
-    if verified_role and verified_role in member.roles:
+    if verified_role and verified_role in getattr(member, "roles", []):
         uid = str(member.id)
         now = time.time()
         if now - xp_cooldowns.get(uid, 0) >= XP_COOLDOWN:
@@ -3314,7 +3624,29 @@ async def on_member_join(member):
     if member.bot:
         return
 
+    joined_age = (discord.utils.utcnow() - member.created_at).days
+    quarantined = in_quarantine(member.id)
+    await register_join(member, joined_age)
+    raid = raid_mode_active() and member.guild.id == MAIN_SERVER_ID
+    if raid and not quarantined and joined_age < RAID_MIN_ACCOUNT_DAYS and not is_trusted(member.guild, member.id):
+        await find_inviter(member.guild)    # garde le suivi des invitations à jour, sans rien créditer
+        if await raid_kick(member):
+            return
+
     await asyncio.sleep(0.5)
+    if quarantined:
+        # Quitter puis revenir ne fait pas sortir de quarantaine
+        raider_role = member.guild.get_role(RAIDER_ROLE_ID)
+        try:
+            if raider_role:
+                await member.add_roles(raider_role, reason="Quarantaine toujours active (retour sur le serveur)")
+            await raid_alert(f"🔒 {member.mention} (`{member.id}`) est revenu(e) : **quarantaine remise**. Ses rôles restent sauvegardés.")
+        except Exception as e:
+            await raid_alert(f"🆘 {member.mention} (`{member.id}`) est revenu(e) et je n'ai pas pu remettre la quarantaine (`{type(e).__name__}`).", ping=True)
+        await block_channels(member.guild, member, "Quarantaine (retour sur le serveur)")
+        await find_inviter(member.guild)
+        return
+
     unverified_role = member.guild.get_role(ROLE_UNVERIFIED_ID)
     if unverified_role:
         try:
@@ -3356,12 +3688,12 @@ async def on_member_join(member):
     already_seen = invited_str in already_invited_ids
     inviter_id = await find_inviter(member.guild)
     account_age_days = (discord.utils.utcnow() - member.created_at).days
-    account_too_young = account_age_days < INVITE_MIN_ACCOUNT_AGE_DAYS
+    account_too_young = account_age_days < INVITE_MIN_ACCOUNT_AGE_DAYS or raid     # rien n'est crédité en mode raid
 
     if inviter_id:
         invite_data.setdefault("invited_by", {})[invited_str] = inviter_id
 
-    arrival_chan = bot.get_channel(INVITE_ARRIVAL_CHANNEL_ID)
+    arrival_chan = None if raid else bot.get_channel(INVITE_ARRIVAL_CHANNEL_ID)
 
     if inviter_id and not already_seen and not account_too_young:
         balances = invite_data.setdefault("balances", {})
@@ -3384,7 +3716,7 @@ async def on_member_join(member):
         await send_log(
             f"🚫 **Invitation non créditée** : {member.mention} (`{member.id}`) a un compte de "
             f"{account_age_days} jour(s) (minimum {INVITE_MIN_ACCOUNT_AGE_DAYS}j requis). "
-            f"Inviteur potentiel : <@{inviter_id}>."
+            f"Inviteur potentiel : <@{inviter_id}>.{' (mode raid actif)' if raid else ''}"
         )
         if arrival_chan:
             msg = random.choice(INVITE_WELCOME_UNKNOWN).format(invited=member.mention)
@@ -3401,29 +3733,6 @@ async def on_member_join(member):
         if arrival_chan:
             msg = random.choice(INVITE_WELCOME_UNKNOWN).format(invited=member.mention)
             await arrival_chan.send(msg)
-@bot.event
-async def on_guild_channel_delete(channel):
-    guild = channel.guild
-    await asyncio.sleep(0.5)
-    try:
-        async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.channel_delete):
-            if time.time() - entry.created_at.timestamp() < 5:
-                await track_deletion(guild, entry.user, "channels")
-            break
-    except:
-        pass
-@bot.event
-async def on_guild_role_delete(role):
-    guild = role.guild
-    await asyncio.sleep(0.5)
-    try:
-        async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.role_delete):
-            if time.time() - entry.created_at.timestamp() < 5:
-                await track_deletion(guild, entry.user, "roles")
-            break
-    except:
-        pass
-
 @bot.event
 async def on_member_remove(member):
     if member.bot:
@@ -3469,7 +3778,7 @@ async def on_member_remove(member):
         await log_chan.send(embed=embed)
 
     # --- Système d'invitations ---
-    invite_depart_chan = bot.get_channel(INVITE_DEPART_CHANNEL_ID)
+    invite_depart_chan = None if raid_mode_active() else bot.get_channel(INVITE_DEPART_CHANNEL_ID)
     if invite_depart_chan:
         known_inviter_id = invite_data.get("invited_by", {}).get(str(member.id))
         if known_inviter_id:
@@ -3481,7 +3790,7 @@ async def on_member_remove(member):
 
     # --- Flush des données "identité" désormais obsolètes (garde XP, invitations, donations, etc.) ---
     uid = str(member.id)
-    if uid in roblox_links:
+    if uid in roblox_links and not in_quarantine(uid):
         del roblox_links[uid]
         await save_roblox_links()
 
@@ -3489,6 +3798,8 @@ async def on_member_remove(member):
 async def on_message_delete(message):
     if message.author.bot or not message.guild:
         return
+    if message.id in automod_deleted:
+        return  # déjà signalé par l'automod
     # Ne pas logger les messages dans les salons mémoire du bot
     if message.channel.id in MEMORY_CHANNELS:
         return
@@ -3523,6 +3834,9 @@ async def on_message_edit(before, after):
         return
     if before.content == after.content:
         return  # Changement d'embed uniquement, pas de contenu
+
+    if await automod_check(after, edited=True):
+        return
 
     if before.channel.id in MEMORY_CHANNELS:
         return
@@ -3586,6 +3900,9 @@ async def on_member_unban(guild, user):
 
 @bot.event
 async def on_member_update(before, after):
+    if in_quarantine(after.id) and before.roles != after.roles:
+        await enforce_quarantine(before, after)
+
     muted_role   = after.guild.get_role(MUTED_ROLE_ID)
     was_muted    = muted_role in before.roles if muted_role else False
     is_muted_now = muted_role in after.roles  if muted_role else False
@@ -3718,8 +4035,9 @@ async def help(ctx):
     ), inline=False)
 
     is_admin = ctx.author.guild_permissions.administrator or is_owner
+    staff = discord.Embed(title="🛠️ Aide — Staff", color=discord.Color.dark_blue())
     if is_admin:
-        embed.add_field(name="⚙️ Admin", value=(
+        staff.add_field(name="⚙️ Admin", value=(
             f"**{COMMAND_PREFIX}setcountchannel** : Définit le salon de comptage.\n"
             f"**{COMMAND_PREFIX}setscore [nb]** : Modifie manuellement le score.\n"
             f"**{COMMAND_PREFIX}lock / unlock** : Verrouille ou déverrouille le salon.\n"
@@ -3727,7 +4045,7 @@ async def help(ctx):
             f"**{COMMAND_PREFIX}giveaway [min] [gagnants] [prix] [condition]** : Lance un giveaway.\n"
             f"**{COMMAND_PREFIX}TicketCreatingChannel [category_id] [logs_id] [Message] [InsideMessage] [channel_id]** : Point de création de tickets."
         ), inline=False)
-        embed.add_field(name="🔨 Modération", value=(
+        staff.add_field(name="🔨 Modération", value=(
             f"**{COMMAND_PREFIX}msgdel [nb] (@user)** : Supprime des messages.\n"
             f"**{COMMAND_PREFIX}ban @user [min] [raison]** : Bannit (0 = permanent).\n"
             f"**{COMMAND_PREFIX}tempban @user [durée] [raison]** : Ban temporaire.\n"
@@ -3739,7 +4057,7 @@ async def help(ctx):
             f"  └ Durée : `10m` = 10 min · `2h` = 2 heures · `7d` = 7 jours\n"
             f"**{COMMAND_PREFIX}unmute @user** : Unmute."
         ), inline=False)
-        embed.add_field(name="⚠️ Warns", value=(
+        staff.add_field(name="⚠️ Warns", value=(
             f"**{COMMAND_PREFIX}warn @user [raison]** : Avertissement simple ({WARNS_PER_BIGWARN} = 1 big warn auto).\n"
             f"**{COMMAND_PREFIX}bigwarn @user [raison]** : Big warn direct (nécessite Ban Members).\n"
             f"**{COMMAND_PREFIX}warnings @user** : Voir l'historique des warns d'un membre.\n"
@@ -3749,13 +4067,16 @@ async def help(ctx):
         ), inline=False)
 
     if is_owner:
-        embed.add_field(name="👑 Owner — Général", value=(
+        staff.add_field(name="👑 Owner — Général", value=(
             f"**{COMMAND_PREFIX}kill** : Éteint le bot.\n"
-            f"**{COMMAND_PREFIX}safe @user** : Lève la quarantaine + whiteliste.\n"
+            f"**{COMMAND_PREFIX}quarantine (@user)** : Met en quarantaine ; sans argument, affiche la liste.\n"
+            f"**{COMMAND_PREFIX}safe @user** : Lève la quarantaine (la personne doit être sur le serveur) + whiteliste.\n"
             f"**{COMMAND_PREFIX}removesafe @user** : Remet sous surveillance anti-raid.\n"
+            f"**{COMMAND_PREFIX}raidmode (on/off) (min)** : Mode raid.\n"
+            f"**{COMMAND_PREFIX}automod (on/test/off)** : Réglages de l'automod.\n"
             f"→ Restauration des rôles via bouton dans <#{ROLE_BACKUP_CHANNEL_ID}>."
         ), inline=False)
-        embed.add_field(name="💰 Owner — Tableau de rémunération", value=(
+        staff.add_field(name="💰 Owner — Tableau de rémunération", value=(
             f"**{COMMAND_PREFIX}SetTableChannel** : Définit le salon d'affichage.\n"
             f"**{COMMAND_PREFIX}AddTableLine @user [valeur] [profession]** : Ajoute une ligne.\n"
             f"**{COMMAND_PREFIX}SetTableValue @user [valeur]** : Met à jour (TotalValue += valeur).\n"
@@ -3763,16 +4084,16 @@ async def help(ctx):
             f"**{COMMAND_PREFIX}GetTableUserValue @user (colonne)** : Affiche les données.\n"
             f"→ Colonnes : `value`, `total`, `profession`, `time`"
         ), inline=False)
-        embed.add_field(name="💸 Owner — Donations", value=(
+        staff.add_field(name="💸 Owner — Donations", value=(
             f"**{COMMAND_PREFIX}RemoveTopBoardRobux [pseudo] [montant]** : Retire des Robux du total d'un donateur.\n"
             f"**{COMMAND_PREFIX}SetTotalRaised [montant]** : Définit le Total Raised (ex : `1250000`, `1.25M`)."
         ), inline=False)
-        embed.add_field(name="📨 Owner — Invitations", value=(
+        staff.add_field(name="📨 Owner — Invitations", value=(
             f"**{COMMAND_PREFIX}AdjustInviteBalance @user [montant] [raison]** : Ajuste le solde d'un membre (+/-).\n"
             f"**{COMMAND_PREFIX}ResetInviteFlag @user** : Permet à un ID de compter à nouveau comme nouvelle invitation.\n"
             f"→ Confirmation des paiements via bouton dans <#{INVITE_CASHOUT_CHANNEL_ID}>."
         ), inline=False)
-        embed.add_field(name="🎮 Owner — Liaison Roblox manuelle", value=(
+        staff.add_field(name="🎮 Owner — Liaison Roblox manuelle", value=(
             f"**{COMMAND_PREFIX}ManualLink @user <pseudo_ou_id_roblox>**\n"
             f"→ Lie manuellement un compte Discord à un compte Roblox, sans passer par le flux "
             f"OAuth habituel (utile si la vérification automatique pose problème).\n"
@@ -3784,7 +4105,7 @@ async def help(ctx):
             f"si le compte Roblox est déjà lié ailleurs.\n"
             f"→ Exemple : `{COMMAND_PREFIX}ManualLink @Jean SuperJoueur123`"
         ), inline=False)
-        embed.add_field(name="💾 Owner — Backup & Setup", value=(
+        staff.add_field(name="💾 Owner — Backup & Setup", value=(
             f"**{COMMAND_PREFIX}backup** : Copie le serveur principal → backup *(backup only)*.\n"
             f"**{COMMAND_PREFIX}COMMANDSON** : Active toutes les commandes sur le serveur backup.\n"
             f"**{COMMAND_PREFIX}status** : État du bot (base, copies, ventes, cookie).\n"
@@ -3797,6 +4118,8 @@ async def help(ctx):
         ), inline=False)
 
     await ctx.send(embed=embed)
+    if staff.fields:
+        await ctx.send(embed=staff)
 
 # --- Système ---
 
@@ -3843,6 +4166,8 @@ async def setuprobloxverify(ctx):
 async def ManualLink(ctx, user: discord.Member, *, roblox_identifier: str):
     if ctx.author.id != OWNER_ID:
         return await ctx.send("❌ Commande réservée au propriétaire.")
+    if in_quarantine(user.id):
+        return await ctx.send(f"❌ {user.mention} est en quarantaine : libère-le/la d'abord avec `{COMMAND_PREFIX}safe`.")
 
     async with ctx.typing():
         roblox_id, roblox_username = await resolve_roblox_user(roblox_identifier)
@@ -3976,6 +4301,7 @@ async def restore(ctx):
     new = await ctx.channel.clone()
     await ctx.channel.delete()
     await new.send("✨ Salon restauré.")
+    await track_action(ctx.guild, ctx.author.id, "suppressions")
 
 @bot.command()
 @commands.has_permissions(administrator=True)
@@ -4078,6 +4404,7 @@ async def ban(ctx, user: discord.Member, duration: int, *, reason: str = "Aucune
             f"📝 Raison : {reason}"
         )
     await ctx.send(f"🔨 {user.mention} banni ({duration_str}). Raison : {reason}")
+    await track_action(ctx.guild, ctx.author.id, "sanctions")
 
 @bot.command()
 @commands.has_permissions(ban_members=True)
@@ -4131,6 +4458,7 @@ async def tempban(ctx, user: discord.Member, duration: str, *, reason: str = "Au
         f"🔨 **{user}** a été banni temporairement pour **{duration_str}**.\n"
         f"📝 Raison : {reason}"
     )
+    await track_action(ctx.guild, ctx.author.id, "sanctions")
 
 @bot.command()
 @commands.has_permissions(ban_members=True)
@@ -4171,6 +4499,7 @@ async def kick(ctx, user: discord.Member, *, reason: str = "Aucune raison fourni
             f"📝 Raison : {reason}"
         )
     await ctx.send(f"👢 {user.mention} expulsé. Raison : {reason}")
+    await track_action(ctx.guild, ctx.author.id, "sanctions")
 
 @bot.command()
 @commands.has_permissions(manage_roles=True)
@@ -4272,42 +4601,29 @@ async def unmute(ctx, user: discord.Member):
     await ctx.send(f"🔊 {user.mention} unmute.")
 
 @bot.command()
-async def safe(ctx, user: discord.Member):
+async def safe(ctx, user: discord.User):
     if ctx.author.id != OWNER_ID:
         return await ctx.send("❌ Commande réservée au propriétaire.")
 
-    user_id = str(user.id)
+    try:
+        member = await ctx.guild.fetch_member(user.id)
+    except discord.NotFound:
+        kept = " Ses rôles restent sauvegardés : réessaie quand il/elle sera revenu(e)." if in_quarantine(user.id) else ""
+        return await ctx.send(f"❌ {user.mention} n'est pas sur le serveur.{kept}")
+
+    if in_quarantine(user.id) or any(r.id == RAIDER_ROLE_ID for r in member.roles):
+        async with ctx.typing():
+            done, text = await release_quarantine(ctx.guild, user.id, f"{COMMAND_PREFIX}safe par {ctx.author}")
+        await ctx.send(text)
+        if not done:
+            return
     safe_users.add(user.id)
     await store.sync("safe_users")
-
-    for channel in ctx.guild.channels:
-        try:
-            overwrite = channel.overwrites_for(user)
-            if overwrite.send_messages is False or overwrite.read_messages is False:
-                await channel.set_permissions(user, overwrite=None)
-        except:
-            pass
-
-    if user_id in quarantined_users:
-        roles_to_restore = []
-        for role_id in quarantined_users[user_id]:
-            role = ctx.guild.get_role(role_id)
-            if role:
-                roles_to_restore.append(role)
-        try:
-            await user.edit(roles=roles_to_restore, reason=f"Safe par {ctx.author}")
-        except Exception as e:
-            await ctx.send(f"⚠️ Erreur restauration des rôles : {e}")
-        del quarantined_users[user_id]
-        await store.sync("quarantine")
-        await ctx.send(f"✅ {user.mention} sorti de quarantaine, rôles restaurés et exclu de la surveillance anti-raid.")
-    else:
-        await ctx.send(f"✅ {user.mention} exclu de la surveillance anti-raid (pas en quarantaine formelle).")
-
-    await send_log(f"🛡️ **Safe** : {user.mention} libéré et whitelisté par {ctx.author.mention}")
+    await ctx.send(f"🛡️ {user.mention} est dans la liste blanche : l'anti-raid et l'automod l'ignorent.")
+    await send_log(f"🛡️ **Safe** : {user.mention} whitelisté par {ctx.author.mention}")
 
 @bot.command()
-async def removesafe(ctx, user: discord.Member):
+async def removesafe(ctx, user: discord.User):
     if ctx.author.id != OWNER_ID:
         return await ctx.send("❌ Commande réservée au propriétaire.")
 
@@ -5703,6 +6019,351 @@ async def backup(ctx):
     await status_msg.edit(content="✅ **Backup terminée !**\nRôles, catégories et salons copiés depuis le serveur principal.")
 
 # ==========================================
+# AUTOMOD
+# ==========================================
+
+AUTOMOD_RULES = {"spam": "Spam", "links": "Liens dangereux", "invites": "Invitations Discord", "mentions": "Mentions en masse"}
+SPAM_WARN = 4                               # avertissement à partir du 4e message
+SPAM_MESSAGES, SPAM_SECONDS = 6, 6          # mute au 6e message en 6 s (1 message par seconde)
+SPAM_DUPLICATES, SPAM_DUP_SECONDS = 6, 30   # mute à la 6e fois du même message en 30 s
+SPAM_WARN_DELAY = 30                        # au plus un avertissement toutes les 30 s par membre
+MAX_USER_MENTIONS, MAX_ROLE_MENTIONS = 3, 3
+SPAM_MUTE, SCAM_MUTE, STRIKE_MUTE = 300, 3600, 600     # durées de mute en secondes
+STRIKES_BEFORE_MUTE, STRIKE_WINDOW = 3, 3600
+
+OFFICIAL_DOMAINS = {
+    "roblox.com", "rbxcdn.com", "rbx.com", "blox.com", "robloxlabs.com",
+    "discord.com", "discord.gg", "discord.gift", "discord.media", "discord.dev", "discord.new", "discord.store",
+    "discordapp.com", "discordapp.net", "discordstatus.com", "discordsays.com",
+    "steamcommunity.com", "steampowered.com", "steamstatic.com",
+}
+ALLOWED_DOMAINS = {"discord.me", "discord.bots.gg", "discords.com", "discordjs.guide"}
+IP_LOGGERS = {
+    "grabify.link", "iplogger.org", "iplogger.com", "iplogger.ru", "iplogger.co", "2no.co", "yip.su", "blasze.com",
+    "blasze.tk", "ipgrabber.ru", "ipgraber.ru", "ps3cfw.com", "wl.gl", "ezstat.ru", "02ip.ru", "maper.info",
+}
+BRANDS = ("roblox", "discord", "steamcommunity", "steampowered")
+LURES = ("free", "gift", "nitro", "claim", "reward", "promo", "login", "signin", "verif", "giveaway", "airdrop",
+         "generator", "robux", "bonus", "gratuit", "hack", "unlock")
+CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x", "у": "y", "і": "i", "ѕ": "s", "ԁ": "d", "ӏ": "l",
+    "ο": "o", "α": "a", "ι": "i", "ν": "v", "ɡ": "g", "ı": "i", "0": "o", "1": "l", "3": "e", "5": "s",
+})
+URL_RE = re.compile(r"https?://([^\s/?#<>()\[\]\"'`|\\]+)([^\s<>()\[\]\"'`|]*)", re.I)
+INVITE_RE = re.compile(r"(discord(?:app)?\.com/invite|discord\.gg|dsc\.gg|discord\.me|invite\.gg)/([A-Za-z0-9-]{2,32})", re.I)
+FREE_RE = re.compile(r"\b(free|gratuits?|gagne[rz]?|claim|get)\b.{0,25}\b(robux|nitro)\b", re.I | re.S)
+
+automod_recent = {}         # {(guild_id, user_id): [(ts, salon, message_id, texte)]}
+automod_warned = {}         # {(guild_id, user_id): dernier avertissement de spam}
+automod_strikes = {}        # {(guild_id, user_id): [timestamps]}
+automod_deleted = []        # derniers messages supprimés par l'automod (pas recopiés dans les logs de messages)
+invite_checks = {}          # {code: (expiration, autorisé)}
+
+
+def clean_host(raw: str) -> str:
+    host = raw.rsplit("@", 1)[-1].split(":")[0].strip(".").lower()
+    try:
+        if "xn--" in host:
+            host = host.encode("ascii").decode("idna")
+    except UnicodeError:
+        pass
+    return host
+
+
+def judge_link(host: str, path: str = ""):
+    """'scam' (dangereux, mute), 'suspect' (supprimé, avertissement) ou None."""
+    registered = ".".join(host.split(".")[-2:])
+    if registered in OFFICIAL_DOMAINS or registered in ALLOWED_DOMAINS or host in ALLOWED_DOMAINS:
+        return None
+    if registered in IP_LOGGERS:
+        return "scam"
+    plain = host.translate(CONFUSABLES)
+    labels = plain.split(".")
+    if ".".join(labels[-2:]) in OFFICIAL_DOMAINS:       # r0blox.com, rоblox.com (lettres ressemblantes)
+        return "scam"
+    for official in ("roblox.com", "discord.com", "discord.gg", "discord.gift", "steamcommunity.com", "steampowered.com"):
+        if re.search(rf"(^|[.-]){re.escape(official)}[.-]", plain):     # roblox.com.piege.ru
+            return "scam"
+    name = labels[-2] if len(labels) >= 2 else labels[0]
+    if name in BRANDS:                                  # roblox.xyz
+        return "scam"
+    text = plain + path.lower()
+    lure = any(w in text for w in LURES)
+    for token in re.split(r"[.-]", ".".join(labels[:-1])):
+        for brand in BRANDS:
+            if brand not in token and len(token) >= 5 and difflib.SequenceMatcher(None, token, brand).ratio() >= 0.83:
+                return "scam" if lure else "suspect"    # robiox.com
+    if lure and any(b in name for b in BRANDS):         # roblox-gift.com
+        return "scam"
+    if any(b in l and any(w in l for w in LURES) for l in labels[:-1] for b in BRANDS):     # discord-nitro.site.ru
+        return "scam"
+    if any(w in name for w in ("robux", "nitro")) and any(w in plain for w in ("free", "gift", "claim", "generator", "gratuit")):
+        return "scam"
+    return None
+
+
+def judge_message_links(content: str):
+    worst = None
+    outside = False
+    for m in URL_RE.finditer(content):
+        host = clean_host(m.group(1))
+        verdict = judge_link(host, m.group(2))
+        if verdict == "scam":
+            return "scam", host
+        if verdict:
+            worst = (verdict, host)
+        if ".".join(host.split(".")[-2:]) not in OFFICIAL_DOMAINS:
+            outside = True
+    if worst:
+        return worst
+    if outside and FREE_RE.search(content):
+        return "suspect", "promesse de Robux ou Nitro gratuits avec un lien"
+    return None
+
+
+async def foreign_invite(guild, content: str):
+    """Première invitation vers un autre serveur, ou None. Celles de ce serveur sont autorisées."""
+    for m in INVITE_RE.finditer(content):
+        site, code = m.group(1).lower(), m.group(2)
+        if site in ("dsc.gg", "discord.me", "invite.gg"):
+            return m.group(0)
+        if code in invite_cache.get(guild.id, {}) or code == guild.vanity_url_code:
+            continue
+        expires, allowed = invite_checks.get(code, (0, None))
+        if time.time() >= expires:
+            try:
+                invite = await bot.fetch_invite(code, with_counts=False, with_expiration=False)
+                allowed = bool(invite.guild and invite.guild.id == guild.id)
+            except discord.NotFound:
+                allowed = True      # invitation expirée ou inexistante : sans danger
+            except discord.HTTPException:
+                continue            # Discord ne répond pas : dans le doute, on ne sanctionne pas
+            if len(invite_checks) > 500:
+                invite_checks.clear()
+            invite_checks[code] = (time.time() + 3600, allowed)
+        if not allowed:
+            return m.group(0)
+    return None
+
+
+def spam_verdict(message):
+    """("mute", [(salon, id)]) si c'est du spam, ("warn", []) si ça commence à l'être, sinon None."""
+    key, now = (message.guild.id, message.author.id), time.time()
+    text = " ".join(message.content.lower().split())
+    if len(automod_recent) > 2000:
+        automod_recent.clear()
+    recent = [r for r in automod_recent.get(key, []) if now - r[0] < SPAM_DUP_SECONDS]
+    recent.append((now, message.channel, message.id, text))
+    automod_recent[key] = recent[-30:]
+    fast = [r for r in recent if now - r[0] < SPAM_SECONDS]
+    same = []
+    if len(text) >= 5 and not text.startswith(COMMAND_PREFIX):
+        same = [r for r in recent if r[3] == text]
+    for found, limit in ((fast, SPAM_MESSAGES), (same, SPAM_DUPLICATES)):
+        if len(found) >= limit:
+            automod_recent.pop(key, None)
+            return "mute", [(r[1], r[2]) for r in found]
+    if max(len(fast), len(same)) >= SPAM_WARN:
+        return "warn", []
+    return None
+
+
+async def spam_warning(message):
+    """Prévient le membre avant le mute (le message n'est pas supprimé)."""
+    key, now = (message.guild.id, message.author.id), time.time()
+    if now - automod_warned.get(key, 0) < SPAM_WARN_DELAY:
+        return
+    if len(automod_warned) > 2000:
+        automod_warned.clear()
+    automod_warned[key] = now
+    if automod_settings["mode"] == "test":
+        return await automod_log(message, "spam", "avertissement", "Mode test : rien n'a été fait")
+    await automod_log(message, "spam", f"{SPAM_WARN} messages", "Averti(e)")
+    try:
+        await message.channel.send(
+            f"⚠️ {message.author.mention} doucement ! Si tu continues à spammer, tu seras muté(e) "
+            f"{SPAM_MUTE // 60} minutes.", delete_after=10)
+    except discord.HTTPException:
+        pass
+
+
+async def automod_verdict(message, edited: bool):
+    """(règle, détail, mute en secondes, messages à supprimer) ou None."""
+    rules = automod_settings["rules"]
+    in_ticket = (getattr(message.channel, "topic", None) or "").startswith("TICKET|")
+    own = [(message.channel, message.id)]
+    if rules.get("links", True):
+        found = judge_message_links(message.content)
+        if found:
+            return "links", found[1], SCAM_MUTE if found[0] == "scam" else 0, own
+    if rules.get("invites", True) and not in_ticket:
+        invite = await foreign_invite(message.guild, message.content)
+        if invite:
+            return "invites", invite, 0, own
+    if rules.get("mentions", True) and not in_ticket:
+        replied = getattr(getattr(message.reference, "resolved", None), "author", None)
+        users = {u.id for u in message.mentions} - {message.author.id, getattr(replied, "id", None)}
+        if len(users) >= MAX_USER_MENTIONS or len(message.role_mentions) >= MAX_ROLE_MENTIONS:
+            return "mentions", f"{len(users)} membres, {len(message.role_mentions)} rôles", 0, own
+    if rules.get("spam", True) and not edited:
+        spam = spam_verdict(message)
+        if spam and spam[0] == "warn":
+            await spam_warning(message)
+        elif spam:
+            return "spam", f"{len(spam[1])} messages", SPAM_MUTE, spam[1]
+    return None
+
+
+async def automod_mute(member, seconds: int, reason: str) -> bool:
+    key = f"{member.guild.id}:{member.id}"
+    if key in mutes_data or not member.guild.get_role(MUTED_ROLE_ID):
+        return False
+    try:
+        await apply_mute(member, f"[Automod] {reason}")
+    except Exception:
+        if key not in mutes_data:
+            return False
+    tempmute_data[key] = {
+        "user_id": member.id, "guild_id": member.guild.id, "end_time": time.time() + seconds,
+        "reason": f"Automod : {reason}", "moderator_id": bot.user.id, "username": str(member)
+    }
+    await save_tempmutes()
+    return True
+
+
+async def automod_log(message, rule: str, detail: str, action: str):
+    chan = bot.get_channel(AUTOMOD_LOG_CHANNEL_ID) or bot.get_channel(MESSAGES_LOG_CHANNEL_ID)
+    if not chan:
+        return
+    embed = discord.Embed(title=f"🛡️ Automod — {AUTOMOD_RULES[rule]}", color=discord.Color.orange(), timestamp=discord.utils.utcnow())
+    embed.add_field(name="Membre", value=f"{message.author.mention} (`{message.author.id}`)", inline=True)
+    embed.add_field(name="Salon", value=message.channel.mention, inline=True)
+    embed.add_field(name="Action", value=action, inline=True)
+    embed.add_field(name="Détail", value=f"`{detail.replace('`', '')[:200]}`", inline=False)
+    text = message.content.replace("`", "'")[:500]
+    if text:
+        embed.add_field(name="Message", value=f"```{text}```", inline=False)
+    try:
+        await chan.send(embed=embed)
+    except discord.HTTPException:
+        pass
+
+
+async def automod_check(message, edited: bool = False) -> bool:
+    """Vérifie un message. True s'il a été supprimé (il ne faut alors plus s'en occuper)."""
+    member, guild = message.author, message.guild
+    if automod_settings["mode"] == "off" or guild.id != MAIN_SERVER_ID:
+        return False
+    perms = getattr(member, "guild_permissions", None)
+    if perms is None or member.bot or perms.administrator or perms.manage_messages or is_trusted(guild, member.id):
+        return False
+    verdict = await automod_verdict(message, edited)
+    if not verdict:
+        return False
+    rule, detail, mute_seconds, targets = verdict
+
+    if automod_settings["mode"] == "test":
+        await automod_log(message, rule, detail, "Mode test : rien n'a été fait")
+        return False
+
+    by_channel = {}
+    for channel, mid in targets:
+        by_channel.setdefault(channel, []).append(mid)
+        automod_deleted.append(mid)
+    del automod_deleted[:-300]
+    for channel, ids in by_channel.items():
+        try:
+            if len(ids) == 1:
+                await channel.get_partial_message(ids[0]).delete()
+            else:
+                await channel.delete_messages([discord.Object(i) for i in ids])
+        except discord.HTTPException:
+            pass
+
+    if not mute_seconds:
+        key, now = (guild.id, member.id), time.time()
+        strikes = [t for t in automod_strikes.get(key, []) if now - t < STRIKE_WINDOW] + [now]
+        automod_strikes[key] = strikes
+        if len(strikes) >= STRIKES_BEFORE_MUTE:
+            automod_strikes.pop(key, None)
+            mute_seconds = STRIKE_MUTE
+    muted = bool(mute_seconds) and await automod_mute(member, mute_seconds, AUTOMOD_RULES[rule])
+    action = f"Supprimé + mute {format_duration(mute_seconds)}" if muted else "Supprimé"
+    await automod_log(message, rule, detail, action)
+    try:
+        notice = f"🔇 muté {format_duration(mute_seconds)}" if muted else "⚠️ message supprimé"
+        await message.channel.send(f"{member.mention} {notice} : {AUTOMOD_RULES[rule].lower()}.", delete_after=10)
+    except discord.HTTPException:
+        pass
+    return True
+
+# ==========================================
+# COMMANDES — PROTECTION
+# ==========================================
+
+@bot.command()
+async def quarantine(ctx, user: discord.Member = None, *, reason: str = "décision du propriétaire"):
+    if ctx.author.id != OWNER_ID:
+        return await ctx.send("❌ Commande réservée au propriétaire.")
+    if user is None:
+        if not quarantined_users:
+            return await ctx.send("✅ Personne n'est en quarantaine.")
+        lines = []
+        for uid, roles in list(quarantined_users.items())[:25]:
+            here = "sur le serveur" if ctx.guild.get_member(int(uid)) else "parti(e) : rôles gardés jusqu'à son retour"
+            lines.append(f"<@{uid}> (`{uid}`) — {len(roles)} rôle(s) sauvegardé(s), {here}")
+        embed = discord.Embed(title="🔒 En quarantaine", description="\n".join(lines), color=discord.Color.red())
+        return await ctx.send(embed=embed)
+    if is_trusted(ctx.guild, user.id):
+        return await ctx.send(f"❌ {user.mention} est protégé(e). Si besoin : `{COMMAND_PREFIX}removesafe` d'abord.")
+    if in_quarantine(user.id):
+        return await ctx.send(f"ℹ️ {user.mention} est déjà en quarantaine.")
+    async with ctx.typing():
+        done = await quarantine_user(ctx.guild, user, reason, manual=True)
+    await ctx.send(f"🔒 {user.mention} est en quarantaine." if done else
+                   f"🆘 Quarantaine incomplète : vérifie <#{RAID_LOG_CHANNEL_ID}>.")
+
+
+@bot.command()
+async def raidmode(ctx, value: str = None, minutes: int = RAID_MODE_MINUTES):
+    if ctx.author.id != OWNER_ID:
+        return await ctx.send("❌ Commande réservée au propriétaire.")
+    value = (value or "").lower()
+    if value == "on":
+        if not 1 <= minutes <= 1440:
+            return await ctx.send("❌ La durée doit être entre 1 et 1440 minutes.")
+        await start_raid_mode(minutes, "activé par le propriétaire")
+        return await ctx.send(f"🛡️ Mode raid activé pour {minutes} min.")
+    if value == "off":
+        raid_mode["until"] = 0
+        join_tracker.clear()
+        await store.sync("state")
+        await raid_alert("✅ **Mode raid arrêté** par le propriétaire.")
+        return await ctx.send("✅ Mode raid désactivé.")
+    state = f"🛡️ **actif**, fin <t:{int(raid_mode['until'])}:R>" if raid_mode_active() else "✅ inactif"
+    await ctx.send(f"Mode raid : {state}\nUtilisation : `{command_usage(ctx.command)}`")
+
+
+@bot.command()
+async def automod(ctx, what: str = None, value: str = None):
+    if ctx.author.id != OWNER_ID:
+        return await ctx.send("❌ Commande réservée au propriétaire.")
+    what, value = (what or "").lower(), (value or "").lower()
+    if what in ("on", "off", "test"):
+        automod_settings["mode"] = what
+        await store.sync("state")
+    elif what in AUTOMOD_RULES and value in ("on", "off"):
+        automod_settings["rules"][what] = value == "on"
+        await store.sync("state")
+    elif what:
+        return await ctx.send(f"❌ Utilisation : `{command_usage(ctx.command)}`")
+    labels = {"on": "✅ actif", "off": "❌ désactivé", "test": "🧪 test (signale sans rien supprimer)"}
+    rules = "\n".join(f"{'✅' if automod_settings['rules'].get(k, True) else '❌'} `{k}` — {v}" for k, v in AUTOMOD_RULES.items())
+    embed = discord.Embed(title="🛡️ Automod", description=f"Mode : **{labels[automod_settings['mode']]}**\n\n{rules}", color=discord.Color.blurple())
+    embed.set_footer(text=command_usage(ctx.command))
+    await ctx.send(embed=embed)
+
+# ==========================================
 # RESTAURATION D'UNE COPIE DE SECOURS
 # ==========================================
 # 1. La copie est téléchargée et vérifiée (empreinte, contenu).
@@ -5737,7 +6398,7 @@ def merge_restore(cur: dict, bak: dict, members: dict, banned: set, alive_giveaw
 
     if "state" in final:
         # Messages Discord actuels et suivi des copies : toujours ceux d'aujourd'hui
-        for name in ("table_meta", "scoreboard", "backup"):
+        for name in ("table_meta", "scoreboard", "backup", "raid_mode", "automod"):
             if cur["state"].get(name):
                 final["state"][name] = copy.deepcopy(cur["state"][name])
         meta = final["state"].setdefault("purchase_meta", {"processed_ids": {}})
@@ -6120,7 +6781,7 @@ async def BackupRestore(ctx, number: int):
 ALL_LOOPS = [
     flush_store, daily_json_backup, check_warn_expiry, check_group_purchases, update_total_raised_counter,
     check_giveaways, check_bans, check_tempbans, check_tempmutes, cleanup_oauth_states, enforce_permissions,
-    update_online_counter, update_roblox_funds,
+    update_online_counter, update_roblox_funds, check_raid_mode,
 ]
 for _loop in ALL_LOOPS:
     guard_loop(_loop)
