@@ -1270,31 +1270,57 @@ def parse_robux(text: str):
         value += int(m.group(2)) * factor // 10 ** len(m.group(2))
     return value if value <= 10 ** 15 else None
 
-purchase_alerts = {}    # {groupe: dernière erreur signalée} — évite de répéter l'alerte toutes les 5 minutes
+PURCHASE_GROUP_PAUSE = 20       # secondes entre la lecture des deux groupes (limite de requêtes Roblox)
+PURCHASE_RETRY_MAX = 2          # nouveaux essais après un HTTP 429, dans le même passage
+PURCHASE_429_BEFORE_ALERT = 6   # passages consécutifs en 429 avant d'alerter (environ 30 min)
+purchase_alerts = {}            # {groupe: dernière erreur signalée}
+purchase_429_count = {}         # {groupe: nombre de passages consécutifs en 429}
 
 async def alert_purchase_error(group_label: str, detail: str):
+    if detail == "HTTP 429":
+        # Limitation temporaire de Roblox : les ventes sont rattrapées au passage suivant
+        purchase_429_count[group_label] = purchase_429_count.get(group_label, 0) + 1
+        if purchase_429_count[group_label] < PURCHASE_429_BEFORE_ALERT:
+            return
+    else:
+        purchase_429_count.pop(group_label, None)
     if purchase_alerts.get(group_label) != detail:
         purchase_alerts[group_label] = detail
         await send_log(f"⚠️ <@{OWNER_ID}> **Achats {group_label}** : lecture des ventes impossible (`{detail}`). "
                        f"Le Total Raised n'augmente pas tant que ce n'est pas réglé.")
 
+def retry_after_seconds(resp) -> float:
+    try:
+        wait = float(resp.headers.get("Retry-After", ""))
+    except ValueError:
+        wait = 30
+    return min(max(wait, 5), 60)
+
 async def check_group_purchases_for(group_id: int, group_label: str, session: aiohttp.ClientSession, headers: dict):
     """Récupère les ventes récentes d'un groupe Roblox et journalise celles qui n'ont pas déjà été traitées."""
+    payload = None
     try:
-        async with session.get(
-            f"https://economy.roblox.com/v2/groups/{group_id}/transactions",
-            params={"transactionType": "Sale", "limit": "100", "sortOrder": "Desc"},
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=15)
-        ) as resp:
-            if resp.status != 200:
-                await alert_purchase_error(group_label, f"HTTP {resp.status}")
+        for attempt in range(PURCHASE_RETRY_MAX + 1):
+            async with session.get(
+                f"https://economy.roblox.com/v2/groups/{group_id}/transactions",
+                params={"transactionType": "Sale", "limit": "100", "sortOrder": "Desc"},
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                status = resp.status
+                if status == 200:
+                    payload = await resp.json()
+                    break
+                wait = retry_after_seconds(resp)
+            if status != 429 or attempt == PURCHASE_RETRY_MAX:
+                await alert_purchase_error(group_label, f"HTTP {status}")
                 return False
-            payload = await resp.json()
+            await asyncio.sleep(wait)
     except Exception as e:
         await alert_purchase_error(group_label, type(e).__name__)
         return False
     purchase_alerts.pop(group_label, None)
+    purchase_429_count.pop(group_label, None)
 
     transactions = payload.get("data", [])
     if not transactions:
@@ -1353,6 +1379,7 @@ async def check_group_purchases():
             headers["X-CSRF-TOKEN"] = csrf_token
 
         changed_ugc = await check_group_purchases_for(ROBLOX_GROUP_UGC, "UGC", session, headers)
+        await asyncio.sleep(PURCHASE_GROUP_PAUSE)
         changed_clothing = await check_group_purchases_for(ROBLOX_GROUP_CLOTHING, "Clothing", session, headers)
 
     if changed_ugc or changed_clothing:
