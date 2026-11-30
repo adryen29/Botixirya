@@ -15,12 +15,24 @@ import gzip
 import io
 import json
 import os
+import sys
 import time
 from threading import Thread
 
 import discord
 from flask import Flask
-from pymongo import AsyncMongoClient, DeleteOne, ReplaceOne
+
+try:
+    from pymongo import AsyncMongoClient, DeleteOne, ReplaceOne
+    from pymongo.errors import (ConfigurationError, OperationFailure, PyMongoError,
+                                ServerSelectionTimeoutError)
+    IMPORT_ERROR = None
+except ImportError as e:
+    IMPORT_ERROR = e
+
+    class PyMongoError(Exception):
+        pass
+    ConfigurationError = OperationFailure = ServerSelectionTimeoutError = PyMongoError
 
 DB_NAME = "botixirya"
 OWNER_ID = 1339332485930160189
@@ -88,6 +100,32 @@ def keep_alive():
 
 class MigrationError(Exception):
     pass
+
+
+def explain(e):
+    """Message clair, sans jamais recopier l'URL MongoDB (elle contient le mot de passe)."""
+    if isinstance(e, MigrationError):
+        return str(e)
+    if isinstance(e, ServerSelectionTimeoutError):
+        return "MongoDB injoignable : vérifie 0.0.0.0/0 (Active) dans Network Access et l'adresse du cluster."
+    if isinstance(e, OperationFailure):
+        return (f"MongoDB refuse l'opération (code {e.code}) : mot de passe ou utilisateur incorrect, "
+                "ou droits insuffisants (readWrite).")
+    if isinstance(e, ConfigurationError):     # inclut InvalidURI
+        return "MONGODB_URI mal formée ou adresse introuvable : recopie l'URL Atlas (mot de passe en lettres et chiffres)."
+    if isinstance(e, PyMongoError):
+        return f"erreur MongoDB ({type(e).__name__})."
+    if isinstance(e, discord.LoginFailure):
+        return "DISCORD_TOKEN invalide."
+    if isinstance(e, discord.PrivilegedIntentsRequired):
+        return "Message Content Intent désactivé dans le portail développeur Discord."
+    if isinstance(e, discord.HTTPException):
+        return f"erreur Discord : {e}"
+    return f"erreur inattendue ({type(e).__name__})."
+
+
+def say(text):
+    print(f"[MIGRATION] {text}", file=sys.stderr, flush=True)
 
 
 # ------------------------------------------------------------------ lecture
@@ -373,8 +411,8 @@ class MigrationClient(discord.Client):
             raw, missing = await read_everything(self)
             cols = build_collections(raw)
         except Exception as e:
-            print("Migration:", type(e).__name__)
-            await log.send(f"❌ **Migration impossible** ({type(e).__name__}) : {e}\nRien n'a été modifié."[:1900])
+            say(explain(e))
+            await log.send(f"❌ **Migration impossible** : {explain(e)}\nRien n'a été modifié."[:1900])
             return
         await log.send(
             content=f"<@{OWNER_ID}>",
@@ -398,9 +436,9 @@ class MigrationClient(discord.Client):
             try:
                 cols, missing = await migrate(self, log.send)
             except Exception as e:
-                print("Migration:", type(e).__name__)
+                say(explain(e))
                 return await log.send(
-                    f"❌ **Migration arrêtée** ({type(e).__name__}) : {e}\n**Aucun salon n'a été supprimé.**"[:1900])
+                    f"❌ **Migration arrêtée** : {explain(e)}\n**Aucun salon n'a été supprimé.**"[:1900])
             await log.send(embed=discord.Embed(
                 title="✅ Migration terminée et vérifiée",
                 description=report(cols, missing),
@@ -412,15 +450,33 @@ class MigrationClient(discord.Client):
             await log.send((text + "\n\nTu peux maintenant remettre le bot corrigé.")[:1900])
 
 
-async def main():
-    token, uri = os.getenv("DISCORD_TOKEN"), os.getenv("MONGODB_URI")
-    if not token or not uri:
-        raise SystemExit("DISCORD_TOKEN ou MONGODB_URI manquant.")
-    keep_alive()
+async def run_migration():
+    if IMPORT_ERROR:
+        raise MigrationError(f"dépendance manquante ({IMPORT_ERROR.name}) : ajoute pymongo>=4.13,<5 à requirements.txt")
+    env = {}
+    for name in ("DISCORD_TOKEN", "MONGODB_URI"):
+        # espaces ou guillemets collés par erreur avec la valeur
+        env[name] = os.getenv(name, "").strip().strip("\"'").strip()
+        if not env[name]:
+            raise MigrationError(f"variable {name} absente du service Koyeb")
+    uri = env["MONGODB_URI"]
+    if not uri.startswith(("mongodb+srv://", "mongodb://")):
+        raise MigrationError("MONGODB_URI doit commencer par mongodb+srv://")
+    if "<" in uri or ">" in uri or "TON_MOT_DE_PASSE" in uri:
+        raise MigrationError("MONGODB_URI contient encore le texte à remplacer par le mot de passe")
+    say("configuration lue, connexion à Discord...")
     mongo = AsyncMongoClient(uri, serverSelectionTimeoutMS=15000)
     async with MigrationClient(mongo) as client:
-        await client.start(token)
+        await client.start(env["DISCORD_TOKEN"])
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # Le serveur web démarre en premier et reste allumé : le déploiement réussit et l'erreur est lisible
+    keep_alive()
+    say("serveur web démarré")
+    try:
+        asyncio.run(run_migration())
+    except Exception as e:
+        say("ARRÊT : " + explain(e))
+    while True:
+        time.sleep(3600)
