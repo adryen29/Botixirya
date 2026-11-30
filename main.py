@@ -11,10 +11,13 @@ import io
 import uuid
 import math
 import copy
+import difflib
 import gzip
 import hashlib
 import hmac
 import signal
+import traceback
+from datetime import timedelta
 import aiohttp
 from pymongo import AsyncMongoClient, DeleteOne, ReplaceOne, UpdateOne
 from pymongo.errors import PyMongoError
@@ -26,6 +29,7 @@ from threading import Thread
 # VARIABLES MODIFIABLES (VISIBLES)
 # ==========================================
 COMMAND_PREFIX = "<aav>"
+BOT_VERSION = "étape 1"          # affichée par <aav>status et au démarrage
 LOG_CHANNEL_ID = 1478437400496705721
 DB_CHANNEL_ID = 1479105188454338611             # Salon Discord servant de base de données
 VERIFY_CHANNEL_ID = 1478658827682582662
@@ -54,6 +58,7 @@ ONLINE_COUNTER_CHANNEL_ID = 1477628409826906183  # Salon vocal affichant le nomb
 # --- MongoDB + copie de secours quotidienne ---
 DB_NAME = "botixirya"
 BACKUP_JSON_CHANNEL_ID = 1577069700561510623   # Salon privé backup-json (0 = copie désactivée)
+COMMAND_ERRORS_CHANNEL_NAME = "commands-errors"   # rapports de bugs (sinon : salon de logs)
 BACKUP_KEEP = 14                # Nombre de copies conservées
 BACKUP_PART_BYTES = 8 * 1024 * 1024   # Au-delà, la copie est fractionnée en plusieurs fichiers
 PURCHASE_DETAIL_DAYS = 90       # Les détails d'achats plus vieux sont archivés dans backup-json (0 = jamais)
@@ -185,6 +190,8 @@ quarantined_users = {}
 safe_users = set()
 mutes_data = {}         # {"guild_id:user_id": {"had_verified": bool}} — membres actuellement mutés
 backup_meta = {"last": None}
+purchase_status = {}    # {"UGC": {"ok": ts, "error": str|None, "error_at": ts, "sale": ts}} — pour status
+cookie_status = {"ok": None, "at": 0, "detail": ""}
 purchase_items = {}     # {item_id: {"n": nom, "t": type}} — évite de répéter le nom dans chaque achat
 ticket_configs = {}
 table_data = {}
@@ -240,7 +247,7 @@ LOGGED_ADMIN_COMMANDS = {
     'tempmute', 'unmute', 'safe', 'removesafe', 'TicketCreatingChannel',
     'SetTableChannel', 'AddTableLine', 'SetTableValue', 'RemoveTableValue',
     'GetTableUserValue', 'RemoveTopBoardRobux', 'backup', 'COMMANDSON',
-    'setuprobloxverify', 'setupverify', 'SetTotalRaised', 'ManualLink', 'cashout', 'AdjustInviteBalance', 'ResetInviteFlag',
+    'setuprobloxverify', 'setupverify', 'SetTotalRaised', 'BackupNow', 'BackupRestore', 'ManualLink', 'cashout', 'AdjustInviteBalance', 'ResetInviteFlag',
     'warn', 'bigwarn', 'unwarn', 'unbigwarn'
 }
 
@@ -314,7 +321,9 @@ class Store:
         self.client = None
         self.db = None
         self.lock = None
+        self.backup_lock = None
         self.ready = False
+        self.restoring = False  # True pendant une restauration : rien n'est enregistré
         self.snap = {}          # {collection: {clé: empreinte déjà enregistrée, ou None si incertaine}}
         self.dirty = set()
         self.touched = {}       # {collection: {clés modifiées}} pour les collections de KEYED
@@ -326,6 +335,7 @@ class Store:
             raise RuntimeError("variable MONGODB_URI manquante")
         if self.client is None:
             self.lock = asyncio.Lock()
+            self.backup_lock = asyncio.Lock()
             self.client = AsyncMongoClient(uri, serverSelectionTimeoutMS=10000, timeoutMS=20000)
             self.db = self.client[DB_NAME]
         doc = await self.db["meta"].find_one({"_id": "migration"})
@@ -363,7 +373,7 @@ class Store:
 
     async def sync(self, *names) -> bool:
         """Enregistre ces collections (en une seule transaction s'il y en a plusieurs). False si échec."""
-        if not self.ready:
+        if not self.ready or self.restoring:
             return False
         error = None
         async with self.lock:
@@ -486,18 +496,26 @@ COLLECTIONS = {
 
 async def load_all():
     """Charge toutes les données, avant que le bot ne se connecte aux événements Discord."""
+    await store.connect()
+    await apply_staged_restore()    # termine une restauration interrompue
+    await load_data()
+
+
+async def load_data():
     global xp_data, donations_data, roblox_links, bans_data, tempban_data, tempmute_data, mutes_data
     global giveaway_data, warn_data, ticket_configs, invite_data, already_invited_ids, table_data
     global purchase_counts, purchase_items, quarantined_users, safe_users, purchase_processed_ids
     global purchase_leaderboard_message_ids, total_raised, scoreboard_message_id, backup_meta
     global current_count, last_user_id, active_counting_channel, table_channel_id, table_message_id
 
-    await store.connect()
     d = {}
     for name in COLLECTIONS:
         if name not in APPEND_ONLY:
             d[name] = await store.load(name)
 
+    store.dirty.clear()
+    store.touched.clear()
+    purchase_data.clear()
     xp_data, donations_data, roblox_links = d["xp"], d["donations"], d["roblox_links"]
     bans_data, tempban_data, tempmute_data, mutes_data = d["bans"], d["tempbans"], d["tempmutes"], d["mutes"]
     giveaway_data, warn_data, ticket_configs = d["giveaways"], d["warns"], d["tickets"]
@@ -615,7 +633,7 @@ async def send_parts(chan, marker: str, filename: str, payload: bytes):
     limit = min(BACKUP_PART_BYTES, getattr(chan.guild, "filesize_limit", BACKUP_PART_BYTES) - 256 * 1024)
     parts = [payload[i:i + limit] for i in range(0, len(payload), limit)] or [b""]
     digest = hashlib.sha256(payload).hexdigest()
-    set_id = str(int(time.time()))
+    set_id = str(time.time_ns() // 1_000_000)
     sent = []
     for n, part in enumerate(parts, start=1):
         name = filename if len(parts) == 1 else f"{filename}.part{n:03d}"
@@ -632,26 +650,35 @@ async def send_parts(chan, marker: str, filename: str, payload: bytes):
 
 async def prune_backups(chan, keep: int):
     """Garde les `keep` dernières copies complètes. Ne touche ni aux archives ni à MIGRATION_BACKUP."""
-    sets, order = {}, []
-    async for m in chan.history(limit=2000):        # du plus récent au plus ancien
-        if m.author.id != bot.user.id or not m.content.startswith("MONGO_BACKUP|"):
-            continue
-        f = m.content.split("|")
-        if len(f) >= 4 and "/" in f[2]:
-            sid, total = f[1], int(f[2].split("/")[1])
-        else:
-            sid, total = f"ancien-{m.id}", 1        # format d'avant le fractionnement
-        if sid not in sets:
-            sets[sid] = {"total": total, "msgs": []}
-            order.append(sid)
-        sets[sid]["msgs"].append(m)
-    complete = [sid for sid in order if len(sets[sid]["msgs"]) == sets[sid]["total"]]
+    complete = [e for e in await list_backups(chan) if not e["migration"]]
     if len(complete) <= keep:
         return
-    oldest_kept = order.index(complete[keep - 1])
-    for sid in order[oldest_kept + 1:]:
-        for m in sets[sid]["msgs"]:
+    kept_ids = {m.id for e in complete[:keep] for m in e["parts"].values()}
+    limit_id = min(kept_ids)
+    async for m in chan.history(limit=2000):
+        if (m.author.id == bot.user.id and m.content.startswith("MONGO_BACKUP|")
+                and m.id < limit_id and m.id not in kept_ids):
             await m.delete()
+
+
+async def make_backup(chan):
+    """Copie complète de la base dans backup-json, relue après l'envoi. Lève une exception en cas d'échec."""
+    async with store.backup_lock:
+        if not await store.flush():
+            raise RuntimeError("des données n'ont pas pu être enregistrées avant la copie")
+        await compact_old_purchases()
+        dump = {}
+        async with store.lock:      # image cohérente : aucun enregistrement pendant la lecture
+            for name in (*COLLECTIONS, *EXTRA_COLLECTIONS):
+                dump[name] = {doc["_id"]: doc["v"] async for doc in store.db[name].find({})}
+        raw = json.dumps(dump, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        del dump
+        payload = await asyncio.to_thread(gzip.compress, raw)
+        del raw
+        today = discord.utils.utcnow().strftime("%Y-%m-%d")
+        await send_parts(chan, "MONGO_BACKUP", f"botixirya-{today}.json.gz", payload)
+        backup_meta["last"] = today
+        await store.sync("state")
 
 
 async def archive_old_purchases(chan):
@@ -666,6 +693,8 @@ async def archive_old_purchases(chan):
     cutoff = int(time.time()) - PURCHASE_DETAIL_DAYS * 86400
     while True:
         batch = {}
+        if store.restoring:
+            return
         async for doc in store.db["purchases"].find({"v.t": {"$lt": cutoff}}):
             if doc["v"].get("t", cutoff) >= cutoff:
                 continue
@@ -705,24 +734,13 @@ async def archive_old_purchases(chan):
 async def daily_json_backup():
     """Une copie complète par jour dans backup-json, fractionnée si elle est trop grosse pour Discord."""
     today = discord.utils.utcnow().strftime("%Y-%m-%d")
-    if not BACKUP_JSON_CHANNEL_ID or backup_meta.get("last") == today:
+    if store.restoring or not BACKUP_JSON_CHANNEL_ID or backup_meta.get("last") == today:
         return
     chan = bot.get_channel(BACKUP_JSON_CHANNEL_ID)
     if not chan:
         return await send_log("⚠️ **Copie de secours** : salon backup-json introuvable.")
     try:
-        await store.flush()
-        await compact_old_purchases()
-        dump = {}
-        for name in (*COLLECTIONS, *EXTRA_COLLECTIONS):
-            dump[name] = {doc["_id"]: doc["v"] async for doc in store.db[name].find({})}
-        raw = json.dumps(dump, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        del dump
-        payload = await asyncio.to_thread(gzip.compress, raw)
-        del raw
-        await send_parts(chan, "MONGO_BACKUP", f"botixirya-{today}.json.gz", payload)
-        backup_meta["last"] = today
-        await store.sync("state")
+        await make_backup(chan)
         await prune_backups(chan, BACKUP_KEEP)
     except Exception as e:
         return await send_log(f"⚠️ **Copie de secours** : échec (`{type(e).__name__}`), nouvel essai dans 1 h.")
@@ -756,7 +774,7 @@ def receive_donation():
     token = request.headers.get("X-Secret-Token", "")
     if not hmac.compare_digest(token.encode("utf-8"), DONATION_SECRET.encode("utf-8")):
         return {"error": "Unauthorized"}, 401
-    if not store.ready:
+    if not store.ready or store.restoring:
         return {"error": "Starting"}, 503
 
     data = request.get_json(silent=True)
@@ -800,6 +818,9 @@ def roblox_callback():
 
     if not code or not state:
         return "<h2>❌ Paramètres manquants.</h2>", 400
+
+    if not store.ready or store.restoring:
+        return "<h2>⏳ Le bot est occupé. Recharge cette page dans une minute.</h2>", 503
 
     state_data = oauth_states.pop(state, None)
     if not state_data:
@@ -995,7 +1016,406 @@ async def global_backup_check(ctx):
         if ctx.command and ctx.command.name in ('backup', 'COMMANDSON'):
             return True
         return commands_on_backup
+    if store.restoring:
+        raise MaintenanceError()
     return True
+
+# ==========================================
+# ERREURS — MESSAGES CLAIRS ET RAPPORTS DE BUGS
+# ==========================================
+
+USAGES = {
+    "ManualLink": "@user <pseudo_ou_id_roblox>",
+    "setscore": "<nombre>",
+    "giveaway": "[minutes] [nb_gagnants] [prix] [condition]  (avec les crochets)",
+    "msgdel": "<nombre> (@user)",
+    "ban": "@user <minutes, 0 = permanent> (raison)",
+    "tempban": "@user <10m, 2h ou 7d> (raison)",
+    "pardon": "<@user ou ID>",
+    "kick": "@user (raison)",
+    "mute": "@user (raison)",
+    "tempmute": "@user <10m, 2h ou 7d> (raison)",
+    "unmute": "@user",
+    "safe": "@user",
+    "removesafe": "@user",
+    "TicketCreatingChannel": "[category_id] [logs_id] [Message] [InsideMessage] [channel_id]  (avec les crochets)",
+    "AddTableLine": "@user <valeur> <profession>",
+    "SetTableValue": "@user <valeur>",
+    "RemoveTableValue": "@user",
+    "GetTableUserValue": "@user (value, total, profession ou time)",
+    "SetTotalRaised": "<montant>  (ex : 1250000 ou 1.25M)",
+    "RemoveTopBoardRobux": "<pseudo> <montant>",
+    "cashout": "<montant>",
+    "AdjustInviteBalance": "@user <montant> (raison)",
+    "ResetInviteFlag": "@user",
+    "warn": "@user (raison)",
+    "bigwarn": "@user (raison)",
+    "warnings": "@user",
+    "unwarn": "@user",
+    "unbigwarn": "@user",
+    "rps": "@user",
+    "8ball": "<question>",
+    "ship": "@user1 @user2",
+    "tictactoe": "@user",
+    "BackupRestore": "<numéro affiché par BackupList>",
+    # arguments facultatifs
+    "invites": "(@user)", "roll": "(nombre de faces)", "rank": "(@user)", "streak": "(@user)",
+    "howgay": "(@user)", "profile": "(@user ou pseudo)", "RobuxDonatedProfile": "(@user ou pseudo)",
+}
+OWNER_COMMANDS = {
+    'setupverify', 'setuprobloxverify', 'ManualLink', 'kill', 'safe', 'removesafe', 'SetTableChannel',
+    'AddTableLine', 'SetTableValue', 'RemoveTableValue', 'GetTableUserValue', 'SetTotalRaised',
+    'RemoveTopBoardRobux', 'AdjustInviteBalance', 'ResetInviteFlag', 'backup', 'COMMANDSON',
+    'status', 'BackupNow', 'BackupList', 'BackupRestore', 'TestError',
+}
+PERMISSION_NAMES = {
+    "administrator": "Administrateur", "ban_members": "Bannir des membres", "kick_members": "Expulser des membres",
+    "manage_messages": "Gérer les messages", "manage_roles": "Gérer les rôles", "manage_channels": "Gérer les salons",
+}
+SECRET_ENV = ("DISCORD_TOKEN", "MONGODB_URI", "ROBLOX_COOKIE", "ROBLOX_CLIENT_SECRET", "DONATION_SECRET")
+BUG_REPORT_DELAY = 600      # un même bug n'est détaillé qu'une fois toutes les 10 minutes
+bug_reports = {}            # {code: {"at": timestamp, "skipped": int}}
+
+
+class MaintenanceError(commands.CheckFailure):
+    """Commande refusée pendant une restauration."""
+
+
+def scrub(text: str) -> str:
+    """Retire les mots de passe et tokens d'un texte avant de l'envoyer sur Discord."""
+    for name in SECRET_ENV:
+        value = os.getenv(name, "").strip().strip("\"'").strip()
+        if len(value) >= 6:
+            text = text.replace(value, "[secret]")
+    return re.sub(r"mongodb(\+srv)?://\S+", "[mongodb]", text)
+
+
+def bug_code(exc: BaseException) -> str:
+    """Code court, identique à chaque fois que le même bug se produit."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    where = "|".join(f"{os.path.basename(f.filename)}:{f.name}:{f.lineno}" for f in frames)
+    return hashlib.sha1(f"{type(exc).__name__}|{where}".encode("utf-8")).hexdigest()[:6].upper()
+
+
+def errors_channel():
+    guild = bot.get_guild(MAIN_SERVER_ID)
+    chan = discord.utils.get(guild.text_channels, name=COMMAND_ERRORS_CHANNEL_NAME) if guild else None
+    return chan or bot.get_channel(LOG_CHANNEL_ID)
+
+
+async def report_bug(where: str, exc: BaseException) -> str:
+    """Envoie le détail d'un bug dans commands-errors et retourne son code."""
+    code = bug_code(exc)
+    now = time.time()
+    entry = bug_reports.get(code)
+    if entry and now - entry["at"] < BUG_REPORT_DELAY:
+        entry["skipped"] += 1
+        return code
+    skipped = entry["skipped"] if entry else 0
+    bug_reports[code] = {"at": now, "skipped": 0}
+    if len(bug_reports) > 500:
+        bug_reports.pop(next(iter(bug_reports)))
+
+    text = scrub("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    print(f"[BUG {code}] {scrub(where)}\n{text}", file=sys.stderr, flush=True)
+    header = f"🐞 **Bug `{code}`** — {scrub(where)}"[:500]
+    if skipped:
+        header += f"\n(répété {skipped} fois depuis le dernier rapport)"
+    try:
+        chan = errors_channel()
+        if chan:
+            await chan.send(
+                content=header,
+                file=discord.File(io.BytesIO(text.encode("utf-8")), filename=f"bug-{code}.txt"),
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+    except Exception:
+        pass
+    return code
+
+
+def command_usage(command) -> str:
+    return f"{COMMAND_PREFIX}{command.name} {USAGES.get(command.name, '')}".strip()
+
+
+async def reply_error(ctx, text: str):
+    try:
+        await ctx.send(text, delete_after=25, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
+
+def suggest_command(ctx, name: str):
+    """Nom de commande le plus proche, parmi celles que l'auteur peut utiliser."""
+    is_owner = ctx.author.id == OWNER_ID
+    perms = getattr(ctx.author, "guild_permissions", None)
+    is_staff = is_owner or bool(perms and perms.administrator)
+    names = {}
+    for c in bot.commands:
+        if c.name in OWNER_COMMANDS and not is_owner:
+            continue
+        if c.name in LOGGED_ADMIN_COMMANDS and c.name != "cashout" and not is_staff:
+            continue
+        names[c.name.lower()] = c.name
+    close = difflib.get_close_matches(name.lower(), list(names), n=1, cutoff=0.6)
+    return names[close[0]] if close else None
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    name = ctx.command.name if ctx.command else None
+    # Serveur de backup désactivé : le bot reste muet, comme avant
+    if ctx.guild and ctx.guild.id == BACKUP_SERVER_ID and not commands_on_backup and name not in ('backup', 'COMMANDSON'):
+        return
+    role_ids = {r.id for r in getattr(ctx.author, "roles", [])}
+    if ctx.author.id != OWNER_ID and role_ids & {MUTED_ROLE_ID, RAIDER_ROLE_ID, ROLE_UNVERIFIED_ID}:
+        if not isinstance(error, commands.CommandInvokeError):
+            return
+
+    if isinstance(error, commands.CommandNotFound):
+        typed = (ctx.invoked_with or "")[:40].replace("`", "")
+        close = suggest_command(ctx, typed)
+        hint = f"Tu voulais dire `{COMMAND_PREFIX}{close}` ?" if close else f"Tape `{COMMAND_PREFIX}help` pour voir la liste."
+        return await reply_error(ctx, f"❓ La commande `{COMMAND_PREFIX}{typed}` n'existe pas. {hint}")
+
+    if isinstance(error, MaintenanceError):
+        return await reply_error(ctx, "⏳ Restauration des données en cours, réessaie dans une minute.")
+
+    if name in OWNER_COMMANDS and ctx.author.id != OWNER_ID and isinstance(error, commands.UserInputError):
+        return await reply_error(ctx, "❌ Commande réservée au propriétaire.")
+
+    if isinstance(error, commands.MissingPermissions):
+        needed = ", ".join(PERMISSION_NAMES.get(p, p) for p in error.missing_permissions)
+        return await reply_error(ctx, f"❌ Tu n'as pas la permission d'utiliser cette commande (il faut : {needed}).")
+    if isinstance(error, commands.BotMissingPermissions):
+        needed = ", ".join(PERMISSION_NAMES.get(p, p) for p in error.missing_permissions)
+        return await reply_error(ctx, f"❌ Il me manque une permission : {needed}.")
+    if isinstance(error, commands.CommandOnCooldown):
+        return await reply_error(ctx, f"⏳ Attends encore {math.ceil(error.retry_after)} s avant de réutiliser cette commande.")
+    if isinstance(error, commands.CheckFailure):
+        return
+
+    if isinstance(error, (commands.MemberNotFound, commands.UserNotFound)):
+        who = str(error.argument)[:60].replace("`", "")
+        return await reply_error(ctx, f"❌ Membre introuvable : `{who}`.\nMentionne-le avec @ ou utilise son ID.\nUtilisation : `{command_usage(ctx.command)}`")
+    if isinstance(error, commands.MissingRequiredArgument):
+        return await reply_error(ctx, f"❌ Il manque une information.\nUtilisation : `{command_usage(ctx.command)}`")
+    if isinstance(error, commands.ArgumentParsingError):
+        return await reply_error(ctx, f"❌ Problème de guillemets dans ta commande.\nUtilisation : `{command_usage(ctx.command)}`")
+    if isinstance(error, commands.UserInputError):
+        return await reply_error(ctx, f"❌ Une valeur n'est pas valide (nombre ou membre attendu).\nUtilisation : `{command_usage(ctx.command)}`")
+
+    original = getattr(error, "original", error)
+    if isinstance(original, discord.Forbidden):
+        return await reply_error(
+            ctx, "❌ Discord me refuse cette action : il me manque une permission, ou mon rôle est trop bas.")
+    where = f"commande `{COMMAND_PREFIX}{name}` par {ctx.author} (`{ctx.author.id}`)"
+    code = await report_bug(where, original)
+    await reply_error(ctx, f"⚠️ Une erreur est survenue (code `{code}`). Le propriétaire a été prévenu.")
+
+
+@bot.event
+async def on_error(event, *args, **kwargs):
+    exc = sys.exc_info()[1]
+    if exc is not None:
+        await report_bug(f"événement `{event}`", exc)
+
+
+async def view_on_error(self, interaction, error, item):
+    """Erreur dans un bouton : le membre reçoit une réponse et le détail part dans commands-errors."""
+    code = await report_bug(f"bouton de `{type(self).__name__}` par {interaction.user}", error)
+    text = f"⚠️ Une erreur est survenue (code `{code}`)."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+discord.ui.View.on_error = view_on_error
+
+
+background_restarts = set()
+
+def guard_loop(loop):
+    """Une tâche automatique qui plante est signalée puis relancée, au lieu de s'arrêter pour de bon."""
+    name = loop.coro.__name__
+
+    async def restart():
+        await asyncio.sleep(60)
+        if not loop.is_running():
+            loop.start()
+
+    async def handler(exc):
+        await report_bug(f"tâche automatique `{name}` (relancée dans 1 min)", exc)
+        task = asyncio.ensure_future(restart())
+        background_restarts.add(task)
+        task.add_done_callback(background_restarts.discard)
+
+    loop.error(handler)
+
+# ==========================================
+# STATUS
+# ==========================================
+
+STATUS_CHANNELS = {
+    "logs": LOG_CHANNEL_ID, "backup-json": BACKUP_JSON_CHANNEL_ID, "logs achats": PURCHASE_LOG_CHANNEL_ID,
+    "top acheteurs": PURCHASE_LEADERBOARD_CHANNEL_ID, "total raised": TOTAL_RAISED_VOICE_CHANNEL_ID,
+    "scoreboard donations": DONATION_SCOREBOARD_CHANNEL_ID, "règlement": VERIFY_CHANNEL_ID,
+    "vérif Roblox": ROBLOX_VERIFY_CHANNEL_ID, "historique vérif": VERIF_HISTORY_LOG_CHANNEL_ID,
+    "arrivées invitations": INVITE_ARRIVAL_CHANNEL_ID, "départs invitations": INVITE_DEPART_CHANNEL_ID,
+    "cashouts": INVITE_CASHOUT_CHANNEL_ID, "warns": WARN_DISPLAY_CHANNEL_ID, "bans": BAN_LOG_CHANNEL_ID,
+    "kicks": KICK_LOG_CHANNEL_ID, "mutes": MUTE_LOG_CHANNEL_ID, "tempbans": TEMPBAN_LOG_CHANNEL_ID,
+    "tempmutes": TEMPMUTE_LOG_CHANNEL_ID, "membres": MEMBER_LOG_CHANNEL_ID, "messages": MESSAGES_LOG_CHANNEL_ID,
+    "actions admin": ADMIN_ACTIONS_LOG_CHANNEL_ID, "actions manuelles": MANUAL_LOG_CHANNEL_ID,
+    "sauvegarde rôles": ROLE_BACKUP_CHANNEL_ID, "raids": RAID_LOG_CHANNEL_ID, "niveaux": LEVEL_UP_CHANNEL_ID,
+    "compteur en ligne": ONLINE_COUNTER_CHANNEL_ID, "funds UGC": FUNDS_UGC_CHANNEL_ID,
+    "funds Clothing": FUNDS_CLOTHING_CHANNEL_ID,
+}
+STATUS_ROLES = {
+    "Membre": ROLE_VERIFIED_ID, "Non-vérifié": ROLE_UNVERIFIED_ID, "Muted": MUTED_ROLE_ID,
+    "Raider": RAIDER_ROLE_ID, "Roblox lié": ROLE_ROBLOX_LINKED_ID,
+    **{f"niveau {n}": i for n, i in LEVEL_ROLES.items()},
+    **{f"{n} invitations": i for n, i in INVITE_LEVEL_ROLES.items()},
+}
+STATUS_PERMISSIONS = {
+    "manage_roles": "Gérer les rôles", "manage_channels": "Gérer les salons", "manage_messages": "Gérer les messages",
+    "ban_members": "Bannir", "kick_members": "Expulser", "manage_guild": "Gérer le serveur",
+    "view_audit_log": "Voir les logs du serveur",
+}
+BOT_STARTED_AT = time.time()
+
+
+def server_problems(guild) -> list:
+    """Salons introuvables, rôles absents ou trop hauts, permissions manquantes."""
+    problems = []
+    perms = guild.me.guild_permissions
+    missing = [label for p, label in STATUS_PERMISSIONS.items() if not getattr(perms, p)]
+    if missing:
+        problems.append("Permissions manquantes : " + ", ".join(missing))
+    lost, locked = [], []
+    for label, cid in STATUS_CHANNELS.items():
+        chan = guild.get_channel(cid)
+        if chan is None:
+            lost.append(label)
+            continue
+        p = chan.permissions_for(guild.me)
+        if not p.view_channel or (isinstance(chan, discord.TextChannel) and not p.send_messages):
+            locked.append(label)
+    if lost:
+        problems.append("Salons introuvables : " + ", ".join(lost))
+    if locked:
+        problems.append("Salons sans accès pour le bot : " + ", ".join(locked))
+    absent, high = [], []
+    for label, rid in STATUS_ROLES.items():
+        role = guild.get_role(rid)
+        if role is None:
+            absent.append(label)
+        elif role >= guild.me.top_role:
+            high.append(label)
+    if absent:
+        problems.append("Rôles introuvables : " + ", ".join(absent))
+    if high:
+        problems.append("Rôles au-dessus de celui du bot (il ne peut pas les donner) : " + ", ".join(high))
+    return problems
+
+
+def ago(stamp) -> str:
+    return f"<t:{int(stamp)}:R>" if stamp else "pas encore"
+
+
+@bot.command()
+async def TestError(ctx):
+    """Provoque une erreur volontaire pour vérifier les rapports de bugs."""
+    if ctx.author.id != OWNER_ID:
+        return await ctx.send("❌ Commande réservée au propriétaire.")
+    bug_reports.clear()
+    raise RuntimeError("erreur de test volontaire (TestError), rien n'est cassé")
+
+
+@bot.command()
+async def status(ctx):
+    if ctx.author.id != OWNER_ID:
+        return await ctx.send("❌ Commande réservée au propriétaire.")
+    embed = discord.Embed(title="🩺 État de Botixirya", timestamp=discord.utils.utcnow())
+    problems = 0
+
+    embed.add_field(
+        name="🤖 Bot",
+        value=f"Version : **{BOT_VERSION}**\nDémarré {ago(BOT_STARTED_AT)}\nLatence : {round(bot.latency * 1000)} ms",
+        inline=True)
+
+    try:
+        start = time.perf_counter()
+        await store.db.command("ping")
+        ms = round((time.perf_counter() - start) * 1000)
+        mongo = f"✅ Connecté ({ms} ms)"
+        try:
+            stats = await store.db.command("dbStats")
+            used = (stats.get("dataSize", 0) + stats.get("indexSize", 0)) / 1048576
+            mongo += f"\nUtilisé : {used:.1f} / 512 Mo"
+        except Exception:
+            pass
+        mongo += f"\nEn attente : {len(store.dirty)} collection(s)"
+    except Exception as e:
+        problems += 1
+        mongo = f"❌ Injoignable (`{type(e).__name__}`)"
+    embed.add_field(name="🗄️ MongoDB", value=mongo, inline=True)
+
+    last = backup_meta.get("last")
+    today = discord.utils.utcnow().strftime("%Y-%m-%d")
+    yesterday = (discord.utils.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
+    fresh = last in (today, yesterday)
+    problems += not fresh
+    embed.add_field(name="💾 Dernière copie", value=f"{'✅' if fresh else '❌'} {last or 'aucune'}", inline=True)
+
+    lines = []
+    for label in ("UGC", "Clothing"):
+        st = purchase_status.get(label, {})
+        if st.get("error"):
+            problems += 1
+            lines.append(f"❌ **{label}** : `{st['error']}` {ago(st.get('error_at'))} (dernier succès : {ago(st.get('ok'))})")
+        elif st.get("ok"):
+            lines.append(f"✅ **{label}** : lu {ago(st['ok'])}, dernière vente vue : {ago(st.get('sale'))}")
+        else:
+            lines.append(f"⏳ **{label}** : pas encore lu depuis le démarrage")
+    embed.add_field(name="🛒 Ventes Roblox", value="\n".join(lines), inline=False)
+
+    if cookie_status["ok"] is None:
+        cookie = "⏳ Pas encore vérifié"
+    elif cookie_status["ok"]:
+        cookie = f"✅ Valide, vérifié {ago(cookie_status['at'])}"
+    else:
+        problems += 1
+        cookie = f"❌ {cookie_status['detail']} ({ago(cookie_status['at'])})"
+    embed.add_field(name="🍪 Cookie Roblox", value=cookie, inline=True)
+
+    secrets = []
+    for label, good in (("OAuth Roblox", bool(ROBLOX_CLIENT_SECRET)),
+                        ("Donations", bool(DONATION_SECRET) and DONATION_SECRET != "change_moi")):
+        problems += not good
+        secrets.append(f"{'✅' if good else '❌'} {label}")
+    embed.add_field(name="🔑 Réglages Koyeb", value="\n".join(secrets), inline=True)
+
+    stopped = [l.coro.__name__ for l in ALL_LOOPS if not l.is_running()]
+    problems += bool(stopped)
+    embed.add_field(
+        name="⚙️ Tâches automatiques",
+        value=f"❌ Arrêtées : {', '.join(stopped)}"[:1000] if stopped else f"✅ {len(ALL_LOOPS)} actives",
+        inline=True)
+
+    guild = bot.get_guild(MAIN_SERVER_ID)
+    found = server_problems(guild) if guild else ["Serveur principal introuvable"]
+    problems += len(found)
+    embed.add_field(
+        name="🏠 Serveur",
+        value="\n".join(f"⚠️ {p}" for p in found)[:1000] if found else "✅ Salons, rôles et permissions OK",
+        inline=False)
+
+    embed.color = discord.Color.green() if not problems else discord.Color.orange()
+    embed.description = "✅ Tout va bien." if not problems else f"⚠️ **{problems}** point(s) à vérifier."
+    await ctx.send(embed=embed)
 
 # ==========================================
 # GESTION DES DONNÉES
@@ -1327,6 +1747,7 @@ async def log_purchase(tx: dict, group_label: str):
     store.touch("purchase_counts", buyer_id)
 
     total_raised += amount
+    purchase_status.setdefault(group_label, {})["sale"] = time.time()
 
     chan = bot.get_channel(PURCHASE_LOG_CHANNEL_ID)
     if chan:
@@ -1435,6 +1856,7 @@ purchase_alerts = {}            # {groupe: dernière erreur signalée}
 purchase_429_count = {}         # {groupe: nombre de passages consécutifs en 429}
 
 async def alert_purchase_error(group_label: str, detail: str):
+    purchase_status.setdefault(group_label, {}).update(error=detail, error_at=time.time())
     if detail == "HTTP 429":
         # Limitation temporaire de Roblox : les ventes sont rattrapées au passage suivant
         purchase_429_count[group_label] = purchase_429_count.get(group_label, 0) + 1
@@ -1479,6 +1901,7 @@ async def check_group_purchases_for(group_id: int, group_label: str, session: ai
         return False
     purchase_alerts.pop(group_label, None)
     purchase_429_count.pop(group_label, None)
+    purchase_status.setdefault(group_label, {}).update(ok=time.time(), error=None)
 
     transactions = payload.get("data", [])
     if not transactions:
@@ -2641,6 +3064,7 @@ async def update_roblox_funds():
 
     cookie = os.getenv("ROBLOX_COOKIE", "")
     if not cookie:
+        cookie_status.update(ok=False, at=time.time(), detail="ROBLOX_COOKIE manquant")
         await send_funds_error("⚠️ **Roblox Funds** : Variable d'environnement `ROBLOX_COOKIE` manquante.")
         return
 
@@ -2664,7 +3088,10 @@ async def update_roblox_funds():
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=10)
             ) as auth_resp:
+                if auth_resp.status == 200:
+                    cookie_status.update(ok=True, at=time.time(), detail="")
                 if auth_resp.status == 401:
+                    cookie_status.update(ok=False, at=time.time(), detail="invalide ou expiré (401)")
                     await send_funds_error(
                         "❌ **Roblox Funds** : Cookie invalide ou expiré (HTTP 401).\n"
                         "Renouvelez la variable `ROBLOX_COOKIE` dans Koyeb."
@@ -2790,7 +3217,7 @@ async def on_ready():
     if not update_total_raised_counter.is_running():
         update_total_raised_counter.start()
 
-    await send_log(f"✅ **Botixirya** prêt. Score : `{current_count}` | Configs tickets : `{len(ticket_configs)}`")
+    await send_log(f"✅ **Botixirya** prêt (version : {BOT_VERSION}). Score : `{current_count}` | Configs tickets : `{len(ticket_configs)}`")
 
 @bot.event
 async def on_message(message):
@@ -3360,6 +3787,11 @@ async def help(ctx):
         embed.add_field(name="💾 Owner — Backup & Setup", value=(
             f"**{COMMAND_PREFIX}backup** : Copie le serveur principal → backup *(backup only)*.\n"
             f"**{COMMAND_PREFIX}COMMANDSON** : Active toutes les commandes sur le serveur backup.\n"
+            f"**{COMMAND_PREFIX}status** : État du bot (base, copies, ventes, cookie).\n"
+            f"**{COMMAND_PREFIX}TestError** : Teste l'envoi des rapports de bugs.\n"
+            f"**{COMMAND_PREFIX}BackupNow** : Fait une copie tout de suite.\n"
+            f"**{COMMAND_PREFIX}BackupList** : Liste des copies.\n"
+            f"**{COMMAND_PREFIX}BackupRestore [numéro]** : Restaure une copie (avec confirmation).\n"
             f"**{COMMAND_PREFIX}setupverify** : Envoie le bouton du règlement.\n"
             f"**{COMMAND_PREFIX}setuprobloxverify** : Envoie le message de vérification Roblox dans le salon dédié."
         ), inline=False)
@@ -4223,7 +4655,7 @@ async def RobuxDonatedProfile(ctx, *, user_input: str = None):
                     break
 
     if not uid or uid not in donations_data:
-        return
+        return await reply_error(ctx, "ℹ️ Aucune donation trouvée pour ce membre.")
 
     entry = donations_data[uid]
     total = entry.get("total", 0)
@@ -5269,6 +5701,429 @@ async def backup(ctx):
             await ctx.send(f"⚠️ Salon `{channel.name}` ignoré : {e}")
 
     await status_msg.edit(content="✅ **Backup terminée !**\nRôles, catégories et salons copiés depuis le serveur principal.")
+
+# ==========================================
+# RESTAURATION D'UNE COPIE DE SECOURS
+# ==========================================
+# 1. La copie est téléchargée et vérifiée (empreinte, contenu).
+# 2. L'état actuel est sauvegardé dans backup-json.
+# 3. Les données à remettre sont d'abord écrites à part (restore_staging), puis appliquées.
+#    Si le bot s'arrête au milieu, l'application reprend toute seule au démarrage suivant.
+
+# Remis exactement comme dans la copie
+RESTORE_EXACT = ("xp", "donations", "warns", "already_invited", "invited_by", "table", "invite_balances",
+                 "purchases", "purchase_counts", "purchase_items", "purchase_monthly", "state")
+
+
+class RestoreStuck(Exception):
+    """La restauration a commencé mais n'a pas pu se terminer : elle reprendra au redémarrage."""
+
+
+def merge_restore(cur: dict, bak: dict, members: dict, banned: set, alive_giveaways: set, now: float) -> dict:
+    """
+    Calcule l'état final. Ce qui existe réellement sur Discord (mutes, bans, tickets, giveaways, liaisons)
+    et les cashouts ne sont jamais ramenés en arrière : on ne rejoue ni une sanction levée, ni un paiement.
+    members : {user_id: {role_ids}} du serveur principal.
+    """
+    final = {n: copy.deepcopy(bak[n]) for n in RESTORE_EXACT if n in bak}
+    if "purchases" in bak:
+        final.setdefault("purchase_monthly", {})
+
+    def absent(key):
+        return key.split(":")[-1] not in members
+
+    def has_role(key, role_id):
+        return role_id in members.get(key.split(":")[-1], ())
+
+    if "state" in final:
+        # Messages Discord actuels et suivi des copies : toujours ceux d'aujourd'hui
+        for name in ("table_meta", "scoreboard", "backup"):
+            if cur["state"].get(name):
+                final["state"][name] = copy.deepcopy(cur["state"][name])
+        meta = final["state"].setdefault("purchase_meta", {"processed_ids": {}})
+        meta["leaderboard_message_ids"] = copy.deepcopy(cur["state"]["purchase_meta"]["leaderboard_message_ids"])
+
+    if "tickets" in bak:
+        final["tickets"] = {**copy.deepcopy(bak["tickets"]), **copy.deepcopy(cur["tickets"])}
+
+    if "giveaways" in bak:
+        final["giveaways"] = copy.deepcopy(cur["giveaways"])
+        for gid, gw in bak["giveaways"].items():
+            if gid not in cur["giveaways"] and (gw.get("ended") or gid in alive_giveaways):
+                final["giveaways"][gid] = {**copy.deepcopy(gw), "ended": gw.get("ended") or gw.get("end_time", 0) <= now}
+
+    if "invite_balances" in bak:
+        cash = copy.deepcopy(bak.get("invite_cashouts", {}))
+        for rid, rec in cur["invite_cashouts"].items():
+            if rid not in cash:     # demandé après la copie : le solde remis doit en tenir compte
+                entry = final["invite_balances"].get(str(rec["user_id"]))
+                if entry:
+                    entry["balance"] = max(0, entry.get("balance", 0) - rec["amount"])
+            cash[rid] = copy.deepcopy(rec)
+        final["invite_cashouts"] = cash
+
+    if "roblox_links" in bak:
+        links = copy.deepcopy(cur["roblox_links"])
+        used = {d.get("roblox_id") for d in links.values()}
+        for uid, d in bak["roblox_links"].items():
+            if uid not in links and uid in members and d.get("roblox_id") not in used:
+                links[uid] = copy.deepcopy(d)
+                used.add(d.get("roblox_id"))
+        final["roblox_links"] = links
+
+    for name in ("bans", "tempbans"):
+        if name in bak:
+            final[name] = copy.deepcopy(cur[name])
+            for key, info in bak[name].items():
+                end = info.get("end_time")
+                if key in cur["bans"] or key in cur["tempbans"] or key not in banned:
+                    continue
+                if end is None or end > now:
+                    final[name][key] = copy.deepcopy(info)
+
+    if "tempmutes" in bak or "mutes" in bak:
+        old_temp = bak.get("tempmutes", {})
+        final["tempmutes"], final["mutes"] = copy.deepcopy(cur["tempmutes"]), copy.deepcopy(cur["mutes"])
+        for name in ("tempmutes", "mutes"):
+            for key, info in bak.get(name, {}).items():
+                if key in final[name]:
+                    continue
+                if absent(key):
+                    if key in old_temp and old_temp[key].get("end_time", 0) <= now:
+                        continue        # mute terminé pendant l'absence
+                elif not has_role(key, MUTED_ROLE_ID):
+                    continue            # mute levé depuis la copie
+                elif name == "tempmutes" and key in cur["mutes"]:
+                    continue            # remplacé depuis par un mute permanent
+                final[name][key] = copy.deepcopy(info)
+
+    if "quarantine" in bak:
+        final["quarantine"] = copy.deepcopy(cur["quarantine"])
+        for uid, roles in bak["quarantine"].items():
+            if uid not in final["quarantine"] and (absent(uid) or has_role(uid, RAIDER_ROLE_ID)):
+                final["quarantine"][uid] = list(roles)
+
+    if "safe_users" in bak:
+        final["safe_users"] = copy.deepcopy(cur["safe_users"] or bak["safe_users"])
+
+    return final
+
+
+async def stage_restore(final: dict):
+    """Écrit l'état final à part. Rien n'est encore modifié dans les vraies données."""
+    staging = store.db["restore_staging"]
+    await staging.delete_many({})
+    ops = [
+        ReplaceOne({"_id": f"{name}/{k}"}, {"_id": f"{name}/{k}", "c": name, "k": k, "v": v}, upsert=True)
+        for name, data in final.items() for k, v in data.items()
+    ]
+    for i in range(0, len(ops), 500):
+        await staging.bulk_write(ops[i:i + 500], ordered=False)
+    count = 0
+    async for _ in staging.find({}, {"_id": 1}):
+        count += 1
+    if count != len(ops):
+        raise RuntimeError("préparation de la restauration incomplète")
+    await store.db["meta"].replace_one(
+        {"_id": "restore"},
+        {"_id": "restore", "status": "commit", "collections": sorted(final), "count": count, "at": time.time()},
+        upsert=True)
+
+
+async def apply_staged_restore() -> bool:
+    """Applique une restauration préparée (peut être rejouée sans risque). True s'il y en avait une."""
+    doc = await store.db["meta"].find_one({"_id": "restore"})
+    if not doc or doc.get("status") != "commit":
+        return False
+    data = {name: {} for name in doc["collections"]}
+    count = 0
+    async for d in store.db["restore_staging"].find({}):
+        data[d["c"]][d["k"]] = d["v"]
+        count += 1
+    if count != doc["count"]:
+        raise RuntimeError("restauration préparée incomplète : préviens le développeur")
+    for name, entries in data.items():
+        col = store.db[name]
+        ops = [ReplaceOne({"_id": k}, {"_id": k, "v": v}, upsert=True) for k, v in entries.items()]
+        async for d in col.find({}, {"_id": 1}):
+            if d["_id"] not in entries:
+                ops.append(DeleteOne({"_id": d["_id"]}))
+        for i in range(0, len(ops), 500):
+            await col.bulk_write(ops[i:i + 500], ordered=False)
+    await store.db["meta"].replace_one(
+        {"_id": "restore"}, {"_id": "restore", "status": "done", "at": time.time()}, upsert=True)
+    await store.db["restore_staging"].delete_many({})
+    return True
+
+
+async def restore_facts(guild, bak: dict):
+    """Ce qui est vrai sur Discord en ce moment : membres, bans encore actifs, giveaways encore affichés."""
+    if not guild.chunked:
+        await guild.chunk()
+    members = {str(m.id): {r.id for r in m.roles} for m in guild.members}
+    banned, alive = set(), set()
+    for key in {*bak.get("bans", {}), *bak.get("tempbans", {})}:
+        gid, uid = key.split(":")
+        if int(gid) != guild.id:
+            continue
+        try:
+            await guild.fetch_ban(discord.Object(int(uid)))
+            banned.add(key)
+        except discord.NotFound:
+            pass
+    for mid, gw in bak.get("giveaways", {}).items():
+        if gw.get("ended") or mid in giveaway_data:
+            continue
+        chan = guild.get_channel(gw.get("channel_id"))
+        if chan:
+            try:
+                await chan.fetch_message(int(mid))
+                alive.add(mid)
+            except discord.NotFound:
+                pass
+    return members, banned, alive
+
+
+async def run_restore(guild, bak: dict):
+    """Restaure une copie déjà vérifiée. Lève RestoreStuck si un redémarrage est nécessaire pour finir."""
+    facts = await restore_facts(guild, bak)
+    store.restoring = True      # commandes refusées et enregistrements suspendus
+    stuck = False
+    try:
+        async with store.lock:
+            cur = {name: copy.deepcopy(view()) for name, view in COLLECTIONS.items()}
+            final = merge_restore(cur, bak, *facts, time.time())
+            try:
+                await stage_restore(final)
+            except Exception as e:
+                try:
+                    doc = await store.db["meta"].find_one({"_id": "restore"})
+                except PyMongoError:
+                    stuck = True
+                    raise RestoreStuck() from e
+                if not doc or doc.get("status") != "commit":
+                    raise           # rien n'a été modifié
+            for attempt in range(5):
+                try:
+                    await apply_staged_restore()
+                    await load_data()
+                    break
+                except PyMongoError as e:
+                    if attempt == 4:
+                        stuck = True
+                        raise RestoreStuck() from e
+                    await asyncio.sleep(5)
+    finally:
+        if not stuck:
+            store.restoring = False
+
+
+async def after_restore(guild):
+    """Remet l'affichage Discord en accord avec les données restaurées."""
+    for ticket_id in ticket_configs:
+        bot.add_view(TicketCreateView(ticket_id))
+    for request_id, record in invite_data["cashouts"].items():
+        if record.get("status") == "pending":
+            bot.add_view(ConfirmPaymentView(request_id))
+    for refresh in (refresh_scoreboard(), refresh_purchase_leaderboards(), refresh_table_message(guild)):
+        try:
+            await refresh
+        except Exception as e:
+            await report_bug("affichage après restauration", e)
+
+
+async def list_backups(chan, limit: int = 2000):
+    """Copies complètes de backup-json, de la plus récente à la plus ancienne."""
+    sets, order = {}, []
+    async for m in chan.history(limit=limit):
+        if m.author.id != bot.user.id or not m.attachments:
+            continue
+        f = m.content.split("|")
+        if f[0] == "MIGRATION_BACKUP":
+            sid, total, digest = f"migration-{m.id}", 1, None
+        elif f[0] == "MONGO_BACKUP" and len(f) >= 4 and "/" in f[2]:
+            sid, total, digest = f[1], int(f[2].split("/")[1]), f[3]
+        elif f[0] == "MONGO_BACKUP":
+            sid, total, digest = f"ancien-{m.id}", 1, None
+        else:
+            continue
+        if sid not in sets:
+            sets[sid] = {"sid": sid, "total": total, "digest": digest, "parts": {}, "at": m.created_at,
+                         "migration": f[0] == "MIGRATION_BACKUP"}
+            order.append(sid)
+        n = int(f[2].split("/")[0]) if digest else 1
+        sets[sid]["parts"][n] = m
+    return [sets[sid] for sid in order if sorted(sets[sid]["parts"]) == list(range(1, sets[sid]["total"] + 1))]
+
+
+async def read_backup(entry: dict) -> dict:
+    """Télécharge, recolle et vérifie une copie. Lève ValueError si elle n'est pas utilisable."""
+    payload = b""
+    for n in range(1, entry["total"] + 1):
+        payload += await entry["parts"][n].attachments[0].read()
+    if entry["digest"] and hashlib.sha256(payload).hexdigest() != entry["digest"]:
+        raise ValueError("le fichier ne correspond pas à son empreinte")
+    try:
+        raw = await asyncio.to_thread(gzip.decompress, payload)
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, EOFError, ValueError):
+        raise ValueError("le fichier est abîmé")
+    known = {*COLLECTIONS, *EXTRA_COLLECTIONS}
+    if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+        raise ValueError("le contenu n'a pas la forme attendue")
+    if not {"xp", "state", "invite_balances", "roblox_links"} <= set(data):
+        raise ValueError("il manque des données essentielles")
+    unknown = set(data) - known
+    if unknown:
+        raise ValueError(f"données inconnues : {', '.join(sorted(unknown))}")
+    return data
+
+
+class RestoreConfirmView(discord.ui.View):
+    def __init__(self, guild, data: dict, label: str):
+        super().__init__(timeout=180)
+        self.guild, self.data, self.label = guild, data, label
+        self.used = False
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != OWNER_ID:
+            await interaction.response.send_message("❌ Réservé au propriétaire.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message and not self.used:
+            try:
+                await self.message.edit(content="⌛ Restauration annulée (aucune réponse).", view=None)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Restaurer cette copie", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        if self.used or store.restoring:
+            return await interaction.response.send_message("⏳ Déjà en cours.", ephemeral=True)
+        self.used = True
+        self.stop()
+        await interaction.response.edit_message(content="⏳ Sauvegarde de l'état actuel avant la restauration...", view=None)
+        channel = interaction.channel
+        try:
+            chan = bot.get_channel(BACKUP_JSON_CHANNEL_ID)
+            await make_backup(chan)
+        except Exception as e:
+            return await channel.send(f"❌ **Restauration annulée** : impossible de sauvegarder l'état actuel (`{type(e).__name__}`). Rien n'a changé.")
+        try:
+            await run_restore(self.guild, self.data)
+        except RestoreStuck:
+            return await channel.send(
+                f"⚠️ <@{OWNER_ID}> **Restauration interrompue** : MongoDB ne répond plus. Les commandes sont bloquées. "
+                f"Redéploie le bot dans Koyeb : elle se terminera toute seule au démarrage.")
+        except Exception as e:
+            code = await report_bug("restauration d'une copie", e)
+            return await channel.send(f"❌ **Restauration annulée** (code `{code}`). Rien n'a changé.")
+        await after_restore(self.guild)
+        await channel.send(f"✅ **Copie du {self.label} restaurée.** L'état d'avant est la copie n°1 dans `{COMMAND_PREFIX}BackupList`.")
+
+    @discord.ui.button(label="Annuler", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        self.used = True
+        self.stop()
+        await interaction.response.edit_message(content="Restauration annulée. Rien n'a changé.", embed=None, view=None)
+
+
+async def backup_command_channel(ctx):
+    """Vérifications communes aux commandes Backup. Retourne le salon backup-json, ou None."""
+    if ctx.author.id != OWNER_ID:
+        await ctx.send("❌ Commande réservée au propriétaire.")
+        return None
+    if not ctx.guild or ctx.guild.id != MAIN_SERVER_ID:
+        await ctx.send("❌ Commande disponible seulement sur le serveur principal.")
+        return None
+    chan = bot.get_channel(BACKUP_JSON_CHANNEL_ID)
+    if not chan:
+        await ctx.send("❌ Salon backup-json introuvable.")
+    return chan
+
+
+@bot.command()
+async def BackupNow(ctx):
+    chan = await backup_command_channel(ctx)
+    if not chan:
+        return
+    async with ctx.typing():
+        try:
+            await make_backup(chan)
+            await prune_backups(chan, BACKUP_KEEP)
+        except Exception as e:
+            code = await report_bug("copie manuelle", e)
+            return await ctx.send(f"❌ La copie a échoué (code `{code}`).")
+    await ctx.send(f"✅ Copie envoyée et vérifiée dans {chan.mention}.")
+
+
+@bot.command()
+async def BackupList(ctx):
+    chan = await backup_command_channel(ctx)
+    if not chan:
+        return
+    async with ctx.typing():
+        found = await list_backups(chan)
+    if not found:
+        return await ctx.send("Aucune copie complète dans backup-json.")
+    lines = []
+    for i, e in enumerate(found[:20], start=1):
+        size = sum(m.attachments[0].size for m in e["parts"].values())
+        size_txt = f"{size / 1048576:.1f} Mo" if size >= 1048576 else f"{max(1, size // 1024)} Ko"
+        extra = " · copie de la migration" if e["migration"] else ""
+        lines.append(f"`{i}` — <t:{int(e['at'].timestamp())}:f> · {size_txt} · {e['total']} fichier(s){extra}")
+    embed = discord.Embed(title="💾 Copies disponibles", description="\n".join(lines), color=discord.Color.blurple())
+    embed.set_footer(text=f"{COMMAND_PREFIX}BackupRestore <numéro> — une confirmation sera demandée")
+    await ctx.send(embed=embed)
+
+
+@bot.command()
+async def BackupRestore(ctx, number: int):
+    chan = await backup_command_channel(ctx)
+    if not chan:
+        return
+    async with ctx.typing():
+        found = await list_backups(chan)
+        if not 1 <= number <= len(found):
+            return await ctx.send(f"❌ Numéro invalide. Tape `{COMMAND_PREFIX}BackupList` pour voir les copies.")
+        entry = found[number - 1]
+        try:
+            data = await read_backup(entry)
+        except ValueError as e:
+            return await ctx.send(f"❌ Cette copie n'est pas utilisable : {e}. Rien n'a changé.")
+
+    label = entry["at"].strftime("%d/%m/%Y à %H:%M UTC")
+    rows = []
+    for title, name in (("XP (membres)", "xp"), ("Donateurs", "donations"), ("Warns", "warns"),
+                        ("Soldes d'invitations", "invite_balances"), ("Tableau", "table"), ("Acheteurs", "purchase_counts")):
+        rows.append(f"{title} : {len(COLLECTIONS[name]())} → **{len(data[name]) if name in data else 'inchangé'}**")
+    robux_now = sum(e.get("balance", 0) for e in invite_data["balances"].values())
+    robux_then = sum(e.get("balance", 0) for e in data["invite_balances"].values())
+    rows.append(f"Total des soldes : {robux_now} → **{robux_then}** Robux (moins les cashouts demandés depuis)")
+    rows.append(f"Total Raised : {total_raised} → **{data['state'].get('total_raised', {}).get('value', 0)}** Robux")
+    embed = discord.Embed(
+        title="⚠️ Confirmer la restauration",
+        description=(
+            f"Copie du **{label}**\n\n" + "\n".join(rows) +
+            "\n\n**Ce qui revient en arrière** : XP, donations, warns, soldes d'invitations, tableau, achats, "
+            "Total Raised et comptage. Ce qui a été gagné depuis cette copie est perdu.\n"
+            "**Ce qui ne revient pas en arrière** : cashouts, mutes, bans, tickets, giveaways en cours et liaisons Roblox récentes.\n\n"
+            "L'état actuel sera sauvegardé juste avant."
+        ),
+        color=discord.Color.red())
+    view = RestoreConfirmView(ctx.guild, data, label)
+    view.message = await ctx.send(embed=embed, view=view)
+
+ALL_LOOPS = [
+    flush_store, daily_json_backup, check_warn_expiry, check_group_purchases, update_total_raised_counter,
+    check_giveaways, check_bans, check_tempbans, check_tempmutes, cleanup_oauth_states, enforce_permissions,
+    update_online_counter, update_roblox_funds,
+]
+for _loop in ALL_LOOPS:
+    guard_loop(_loop)
 
 # ==========================================
 
