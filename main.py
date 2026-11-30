@@ -12,10 +12,11 @@ import uuid
 import math
 import copy
 import gzip
+import hashlib
 import hmac
 import signal
 import aiohttp
-from pymongo import AsyncMongoClient, DeleteOne, ReplaceOne
+from pymongo import AsyncMongoClient, DeleteOne, ReplaceOne, UpdateOne
 from pymongo.errors import PyMongoError
 from flask import Flask, request
 import requests as req_lib
@@ -54,6 +55,9 @@ ONLINE_COUNTER_CHANNEL_ID = 1477628409826906183  # Salon vocal affichant le nomb
 DB_NAME = "botixirya"
 BACKUP_JSON_CHANNEL_ID = 1577069700561510623   # Salon privé backup-json (0 = copie désactivée)
 BACKUP_KEEP = 14                # Nombre de copies conservées
+BACKUP_PART_BYTES = 8 * 1024 * 1024   # Au-delà, la copie est fractionnée en plusieurs fichiers
+PURCHASE_DETAIL_DAYS = 90       # Les détails d'achats plus vieux sont archivés dans backup-json (0 = jamais)
+PURCHASE_ARCHIVE_BATCH = 20000  # Nombre maximum d'achats par fichier d'archive
 XP_FLUSH_SECONDS = 30           # L'XP est regroupée puis enregistrée à cet intervalle
 
 # --- Système d'invitations ---
@@ -181,6 +185,7 @@ quarantined_users = {}
 safe_users = set()
 mutes_data = {}         # {"guild_id:user_id": {"had_verified": bool}} — membres actuellement mutés
 backup_meta = {"last": None}
+purchase_items = {}     # {item_id: {"n": nom, "t": type}} — évite de répéter le nom dans chaque achat
 ticket_configs = {}
 table_data = {}
 table_channel_id = None
@@ -312,6 +317,7 @@ class Store:
         self.ready = False
         self.snap = {}          # {collection: {clé: empreinte déjà enregistrée, ou None si incertaine}}
         self.dirty = set()
+        self.touched = {}       # {collection: {clés modifiées}} pour les collections de KEYED
         self.last_alert = 0
 
     async def connect(self):
@@ -341,12 +347,14 @@ class Store:
         live = COLLECTIONS[name]()
         snap = self.snap.setdefault(name, {})
         ops, after = [], {}
+        if name in KEYED:       # grosses collections : on ne regarde que les clés signalées
+            live = {k: live[k] for k in self.touched.get(name, ()) if k in live}
         for k, v in live.items():
             fp = self.fingerprint(v)
             if snap.get(k) != fp:
                 ops.append(ReplaceOne({"_id": k}, {"_id": k, "v": copy.deepcopy(v)}, upsert=True))
                 after[k] = fp
-        if name not in APPEND_ONLY:
+        if name not in APPEND_ONLY and name not in KEYED:
             for k in list(snap):
                 if k not in live:
                     ops.append(DeleteOne({"_id": k}))
@@ -387,8 +395,13 @@ class Store:
             else:
                 for name, (_, after) in work.items():
                     for k, fp in after.items():
+                        if name in KEYED:
+                            current = COLLECTIONS[name]().get(k)
+                            if current is not None and self.fingerprint(current) == fp:
+                                self.touched.get(name, set()).discard(k)
                         if name in APPEND_ONLY:
-                            COLLECTIONS[name]().pop(k, None)
+                            if self.fingerprint(COLLECTIONS[name]().get(k)) == fp:
+                                COLLECTIONS[name]().pop(k, None)
                             self.snap[name].pop(k, None)
                         elif fp is None:
                             self.snap[name].pop(k, None)
@@ -411,6 +424,9 @@ class Store:
             except Exception:
                 pass
 
+    def touch(self, name, key):
+        self.touched.setdefault(name, set()).add(key)
+
     def mark(self, name):
         self.dirty.add(name)
 
@@ -423,6 +439,10 @@ store = Store()
 
 # Collections écrites mais jamais relues par le bot (vidées de la mémoire après enregistrement)
 APPEND_ONLY = {"purchases"}
+# Collections pouvant devenir très grandes : chaque modification est signalée avec store.touch()
+KEYED = {"purchase_counts"}
+# Collections gérées directement dans MongoDB (incluses dans la copie de secours)
+EXTRA_COLLECTIONS = ("purchase_monthly",)
 
 
 def state_view():
@@ -457,6 +477,7 @@ COLLECTIONS = {
     "table":           lambda: table_data,
     "purchases":       lambda: purchase_data,
     "purchase_counts": lambda: purchase_counts,
+    "purchase_items":  lambda: purchase_items,
     "quarantine":      lambda: quarantined_users,
     "safe_users":      lambda: {str(uid): True for uid in safe_users},
     "state":           state_view,
@@ -467,7 +488,7 @@ async def load_all():
     """Charge toutes les données, avant que le bot ne se connecte aux événements Discord."""
     global xp_data, donations_data, roblox_links, bans_data, tempban_data, tempmute_data, mutes_data
     global giveaway_data, warn_data, ticket_configs, invite_data, already_invited_ids, table_data
-    global purchase_counts, quarantined_users, safe_users, purchase_processed_ids
+    global purchase_counts, purchase_items, quarantined_users, safe_users, purchase_processed_ids
     global purchase_leaderboard_message_ids, total_raised, scoreboard_message_id, backup_meta
     global current_count, last_user_id, active_counting_channel, table_channel_id, table_message_id
 
@@ -484,6 +505,7 @@ async def load_all():
     already_invited_ids = set(d["already_invited"])
     table_data, purchase_counts, quarantined_users = d["table"], d["purchase_counts"], d["quarantine"]
     safe_users = {int(uid) for uid in d["safe_users"]}
+    purchase_items = d["purchase_items"]
 
     st = d["state"]
     counting = st.get("counting", {})
@@ -496,6 +518,9 @@ async def load_all():
     purchase_processed_ids = st.get("purchase_meta", {}).get("processed_ids", {})
     purchase_leaderboard_message_ids = st.get("purchase_meta", {}).get(
         "leaderboard_message_ids", {"discord": None, "all": None})
+    # "0" et "" ne sont pas de vrais identifiants de vente
+    for label in purchase_processed_ids:
+        purchase_processed_ids[label] = [i for i in purchase_processed_ids[label] if i not in ("0", "", "None")]
     total_raised = st.get("total_raised", {}).get("value", 0)
     backup_meta = st.get("backup", {"last": None})
     store.ready = True
@@ -555,9 +580,130 @@ async def flush_store():
     await store.flush()
 
 
+def compact_purchase(buyer_id, item_id, amount, group_label, created_at):
+    """Format compact : b=acheteur, i=objet, r=Robux, g=groupe, t=date (secondes)."""
+    from datetime import datetime, timezone
+    try:
+        stamp = int(datetime.strptime(str(created_at)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    except ValueError:
+        stamp = int(time.time())
+    return {"b": str(buyer_id), "i": str(item_id) if item_id is not None else "", "r": amount,
+            "g": group_label, "t": stamp}
+
+
+async def compact_old_purchases():
+    """Convertit les achats déjà enregistrés dans l'ancien format (une seule fois)."""
+    ops = []
+    async for doc in store.db["purchases"].find({"v.buyer_id": {"$exists": True}}):
+        v = doc["v"]
+        if "buyer_id" not in v:
+            continue
+        if v.get("item_id") is not None:
+            purchase_items.setdefault(str(v["item_id"]), {"n": v.get("item_name", "?"), "t": v.get("item_type", "Asset")})
+        ops.append(ReplaceOne({"_id": doc["_id"]}, {"_id": doc["_id"], "v": compact_purchase(
+            v["buyer_id"], v.get("item_id"), v.get("amount", 0), v.get("group_label", "?"), v.get("at"))}))
+    if ops and await store.sync("purchase_items"):      # noms d'objets enregistrés avant de les retirer
+        for i in range(0, len(ops), 500):
+            await store.db["purchases"].bulk_write(ops[i:i + 500], ordered=False)
+
+
+async def send_parts(chan, marker: str, filename: str, payload: bytes):
+    """
+    Envoie un fichier, fractionné si besoin, puis le relit pour vérifier qu'il est intact.
+    Chaque message : MARQUEUR|identifiant|partie/total|sha256
+    """
+    limit = min(BACKUP_PART_BYTES, getattr(chan.guild, "filesize_limit", BACKUP_PART_BYTES) - 256 * 1024)
+    parts = [payload[i:i + limit] for i in range(0, len(payload), limit)] or [b""]
+    digest = hashlib.sha256(payload).hexdigest()
+    set_id = str(int(time.time()))
+    sent = []
+    for n, part in enumerate(parts, start=1):
+        name = filename if len(parts) == 1 else f"{filename}.part{n:03d}"
+        sent.append(await chan.send(
+            content=f"{marker}|{set_id}|{n}/{len(parts)}|{digest}",
+            file=discord.File(io.BytesIO(part), filename=name)))
+    check = hashlib.sha256()
+    for msg in sent:
+        check.update(await msg.attachments[0].read())
+    if check.hexdigest() != digest:
+        raise RuntimeError("fichier envoyé incorrect")
+    return set_id
+
+
+async def prune_backups(chan, keep: int):
+    """Garde les `keep` dernières copies complètes. Ne touche ni aux archives ni à MIGRATION_BACKUP."""
+    sets, order = {}, []
+    async for m in chan.history(limit=2000):        # du plus récent au plus ancien
+        if m.author.id != bot.user.id or not m.content.startswith("MONGO_BACKUP|"):
+            continue
+        f = m.content.split("|")
+        if len(f) >= 4 and "/" in f[2]:
+            sid, total = f[1], int(f[2].split("/")[1])
+        else:
+            sid, total = f"ancien-{m.id}", 1        # format d'avant le fractionnement
+        if sid not in sets:
+            sets[sid] = {"total": total, "msgs": []}
+            order.append(sid)
+        sets[sid]["msgs"].append(m)
+    complete = [sid for sid in order if len(sets[sid]["msgs"]) == sets[sid]["total"]]
+    if len(complete) <= keep:
+        return
+    oldest_kept = order.index(complete[keep - 1])
+    for sid in order[oldest_kept + 1:]:
+        for m in sets[sid]["msgs"]:
+            await m.delete()
+
+
+async def archive_old_purchases(chan):
+    """
+    Une fois par mois : envoie les vieux détails d'achats dans backup-json (gardés pour toujours), vérifie le fichier,
+    puis les remplace dans MongoDB par des totaux mensuels par objet. Classements et Total Raised ne changent pas.
+    """
+    from datetime import datetime, timezone
+    month = discord.utils.utcnow().strftime("%Y-%m")
+    if not PURCHASE_DETAIL_DAYS or backup_meta.get("archive_month") == month:
+        return
+    cutoff = int(time.time()) - PURCHASE_DETAIL_DAYS * 86400
+    while True:
+        batch = {}
+        async for doc in store.db["purchases"].find({"v.t": {"$lt": cutoff}}):
+            if doc["v"].get("t", cutoff) >= cutoff:
+                continue
+            batch[doc["_id"]] = doc["v"]
+            if len(batch) >= PURCHASE_ARCHIVE_BATCH:
+                break
+        if not batch:
+            break
+        used = {v["i"] for v in batch.values()}
+        content = {"purchases": batch, "items": {i: purchase_items[i] for i in used if i in purchase_items}}
+        raw = json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        payload = await asyncio.to_thread(gzip.compress, raw)
+        await send_parts(chan, "PURCHASE_ARCHIVE", f"achats-jusqu-au-{time.strftime('%Y-%m-%d', time.gmtime(cutoff))}.json.gz", payload)
+
+        keys = list(batch)
+        for i in range(0, len(keys), 400):
+            chunk, totals = keys[i:i + 400], {}
+            for k in chunk:
+                v = batch[k]
+                when = datetime.fromtimestamp(v["t"], tz=timezone.utc).strftime("%Y-%m")
+                agg = totals.setdefault(f"{when}:{v['g']}:{v['i']}", {"n": 0, "r": 0})
+                agg["n"] += 1
+                agg["r"] += v["r"]
+
+            async def move(session):        # tout ou rien : un achat n'est jamais compté deux fois ni perdu
+                await store.db["purchase_monthly"].bulk_write(
+                    [UpdateOne({"_id": k}, {"$inc": {"v.n": a["n"], "v.r": a["r"]}}, upsert=True) for k, a in totals.items()],
+                    session=session)
+                await store.db["purchases"].bulk_write([DeleteOne({"_id": k}) for k in chunk], session=session)
+            async with store.client.start_session() as session:
+                await session.with_transaction(move)
+    backup_meta["archive_month"] = month
+    await store.sync("state")
+
+
 @tasks.loop(hours=1)
 async def daily_json_backup():
-    """Une copie complète par jour dans le salon backup-json (les plus anciennes sont supprimées)."""
+    """Une copie complète par jour dans backup-json, fractionnée si elle est trop grosse pour Discord."""
     today = discord.utils.utcnow().strftime("%Y-%m-%d")
     if not BACKUP_JSON_CHANNEL_ID or backup_meta.get("last") == today:
         return
@@ -566,23 +712,24 @@ async def daily_json_backup():
         return await send_log("⚠️ **Copie de secours** : salon backup-json introuvable.")
     try:
         await store.flush()
+        await compact_old_purchases()
         dump = {}
-        for name in COLLECTIONS:
+        for name in (*COLLECTIONS, *EXTRA_COLLECTIONS):
             dump[name] = {doc["_id"]: doc["v"] async for doc in store.db[name].find({})}
-        raw = json.dumps(dump, ensure_ascii=False).encode("utf-8")
+        raw = json.dumps(dump, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        del dump
         payload = await asyncio.to_thread(gzip.compress, raw)
-        await chan.send(
-            content=f"MONGO_BACKUP|{today}",
-            file=discord.File(io.BytesIO(payload), filename=f"botixirya-{today}.json.gz")
-        )
+        del raw
+        await send_parts(chan, "MONGO_BACKUP", f"botixirya-{today}.json.gz", payload)
         backup_meta["last"] = today
         await store.sync("state")
-        old = [m async for m in chan.history(limit=200)
-               if m.author.id == bot.user.id and m.content.startswith("MONGO_BACKUP|")]
-        for m in old[BACKUP_KEEP:]:
-            await m.delete()
+        await prune_backups(chan, BACKUP_KEEP)
     except Exception as e:
-        await send_log(f"⚠️ **Copie de secours** : échec (`{type(e).__name__}`), nouvel essai dans 1 h.")
+        return await send_log(f"⚠️ **Copie de secours** : échec (`{type(e).__name__}`), nouvel essai dans 1 h.")
+    try:
+        await archive_old_purchases(chan)
+    except Exception as e:
+        await send_log(f"⚠️ **Archive des achats** : échec (`{type(e).__name__}`), nouvel essai demain. Aucun achat perdu.")
 
 # ==========================================
 
@@ -1107,7 +1254,7 @@ async def check_warn_expiry():
 
 async def save_purchase_data():
     # Détails, totaux acheteurs, déduplication et Total Raised : tout ou rien (transaction)
-    await store.sync("purchases", "purchase_counts", "state")
+    await store.sync("purchases", "purchase_counts", "purchase_items", "state")
 
 # ==========================================
 # SYSTÈME DE SUIVI DES ACHATS ROBLOX — LOGIQUE
@@ -1142,6 +1289,15 @@ async def fetch_roblox_avatar_url(roblox_id: str):
         pass
     return None
 
+def purchase_key(tx: dict) -> str:
+    """Identifiant unique d'une vente : id s'il est réel, sinon idHash, sinon une empreinte de la vente."""
+    if tx.get("id"):
+        return str(tx["id"])
+    if tx.get("idHash"):
+        return str(tx["idHash"])
+    raw = json.dumps([tx.get("created"), tx.get("agent"), tx.get("details"), tx.get("currency")], sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
 async def log_purchase(tx: dict, group_label: str):
     """Journalise un achat détecté : embed visuel + mise à jour des agrégats acheteur/total."""
     global total_raised
@@ -1150,7 +1306,7 @@ async def log_purchase(tx: dict, group_label: str):
     details = tx.get("details", {}) or {}
     currency = tx.get("currency", {}) or {}
 
-    tx_id = str(tx.get("id", ""))
+    tx_id = purchase_key(tx)
     buyer_id = str(agent.get("id", "?"))
     buyer_name = agent.get("name", "Inconnu")
     item_id = details.get("id")
@@ -1159,17 +1315,16 @@ async def log_purchase(tx: dict, group_label: str):
     amount = currency.get("amount", 0)
     created_at = tx.get("created", discord.utils.utcnow().isoformat())
 
-    purchase_data[tx_id] = {
-        "buyer_id": buyer_id, "buyer_name": buyer_name,
-        "item_id": item_id, "item_name": item_name, "item_type": item_type,
-        "amount": amount, "group_label": group_label, "at": created_at
-    }
+    purchase_data[tx_id] = compact_purchase(buyer_id, item_id, amount, group_label, created_at)
+    if item_id is not None:
+        purchase_items[str(item_id)] = {"n": item_name, "t": item_type}
 
     entry = purchase_counts.get(buyer_id, {"username": buyer_name, "purchase_count": 0, "total_spent": 0})
     entry["username"] = buyer_name
     entry["purchase_count"] = entry.get("purchase_count", 0) + 1
     entry["total_spent"] = entry.get("total_spent", 0) + amount
     purchase_counts[buyer_id] = entry
+    store.touch("purchase_counts", buyer_id)
 
     total_raised += amount
 
@@ -1192,7 +1347,10 @@ async def log_purchase(tx: dict, group_label: str):
             value=f"[Voir sur Roblox](https://www.roblox.com/users/{buyer_id}/profile)",
             inline=True
         )
-        await chan.send(embed=embed)
+        try:
+            await chan.send(embed=embed)
+        except Exception:
+            pass    # l'achat est compté même si son message n'a pas pu être envoyé
 
 def build_purchase_leaderboard_embeds(guild):
     reverse_links = {}
@@ -1329,24 +1487,21 @@ async def check_group_purchases_for(group_id: int, group_label: str, session: ai
     ids_for_group = purchase_processed_ids.setdefault(group_label, [])
     is_first_run = len(ids_for_group) == 0
 
-    new_ones = [tx for tx in transactions if str(tx.get("id", "")) not in ids_for_group]
+    new_ones = [tx for tx in transactions if purchase_key(tx) not in ids_for_group]
     if not new_ones:
         return False
 
     # Premier démarrage pour CE groupe : on enregistre juste le point de départ, rien à journaliser rétroactivement
     if is_first_run:
         for tx in transactions:
-            tx_id = str(tx.get("id", ""))
-            if tx_id:
-                ids_for_group.append(tx_id)
+            ids_for_group.append(purchase_key(tx))
         del ids_for_group[:-PURCHASE_PROCESSED_IDS_CAP]
         return True
 
     # Les plus anciennes d'abord pour un ordre chronologique correct dans les logs
     for tx in reversed(new_ones):
-        tx_id = str(tx.get("id", ""))
+        ids_for_group.append(purchase_key(tx))     # avant le log : jamais compté deux fois
         await log_purchase(tx, group_label)
-        ids_for_group.append(tx_id)
 
     del ids_for_group[:-PURCHASE_PROCESSED_IDS_CAP]
     return True
