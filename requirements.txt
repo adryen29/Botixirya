@@ -1,4 +1,5 @@
-discord.py
+discord.py>=2.4,<3
 flask
 aiohttp
 requests
+pymongo>=4.13,<5
