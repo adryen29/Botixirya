@@ -18,6 +18,7 @@ import hmac
 import signal
 import traceback
 from datetime import timedelta
+from functools import partial
 import aiohttp
 from pymongo import AsyncMongoClient, DeleteOne, ReplaceOne, UpdateOne
 from pymongo.errors import PyMongoError
@@ -29,7 +30,7 @@ from threading import Thread
 # VARIABLES MODIFIABLES (VISIBLES)
 # ==========================================
 COMMAND_PREFIX = "<aav>"
-BOT_VERSION = "étape 2.1"          # affichée par <aav>status et au démarrage
+BOT_VERSION = "étape 2.5"          # affichée par <aav>status et au démarrage
 LOG_CHANNEL_ID = 1478437400496705721
 DB_CHANNEL_ID = 1479105188454338611             # Salon Discord servant de base de données
 VERIFY_CHANNEL_ID = 1478669348989177997
@@ -97,6 +98,9 @@ WARN_LOG_CHANNEL_ID = 1545832162748792972   # Sauvegarde JSON pure des warns/big
 WARN_DISPLAY_CHANNEL_ID = 1545840009150464151   # Embeds lisibles des warns/big warns (pour consultation humaine)
 WARN_SIMPLE_EXPIRY_DAYS = 30    # Un warn simple expire après ce délai s'il n'a jamais atteint 3
 BIGWARN_EXPIRY_DAYS = 90        # Un big warn expire après ce délai sans nouveau big warn
+BIGWARN_MUTE_1 = 1 * 86400       # Mute du 1er big warn (secondes)
+BIGWARN_MUTE_2 = 3 * 86400       # Mute du 2e big warn
+BIGWARN_BAN = 31 * 86400         # Ban du 3e big warn
 WARNS_PER_BIGWARN = 3           # Nombre de warns simples consommés pour déclencher un big warn automatique
 
 # --- Messages de bienvenue du système d'invitations (un choisi au hasard à chaque arrivée) ---
@@ -123,6 +127,10 @@ BACKUP_SERVER_ID = 1481205788566618115           # Serveur de backup
 
 RAID_THRESHOLD = 3                               # Nb suppressions déclenchant l'anti-raid
 RAID_WINDOW = 600                                # Fenêtre de temps en secondes (10 minutes)
+EVERYONE_LIMIT = 4                               # @everyone non autorisés avant quarantaine...
+EVERYONE_WINDOW = 600                            # ...en autant de secondes
+EVERYONE_WARN = False                            # Prévenir dans le salon et dans automod-logs
+WEBHOOK_EVERYONE_LIMIT = 2                       # @everyone d'un webhook avant sa suppression
 
 ROLE_BACKUP_CHANNEL_ID = 1481211118843203647     # Sauvegarde des rôles avant quarantaine
 RAID_LOG_CHANNEL_ID = 1481211696109326466        # Logs des tentatives de raid
@@ -163,6 +171,8 @@ LEVEL_ROLES = {
     50:  1483745915004129280,
     100: 1483745942468296704,
 }
+SLOTS_COOLDOWN = 600    # Secondes entre deux parties de slots
+ROULETTE_MUTE = 120     # Durée du mute de la roulette
 XP_COOLDOWN = 60        # Secondes entre deux gains d'XP par utilisateur
 XP_MIN = 15             # XP minimum par message
 XP_MAX = 25             # XP maximum par message
@@ -190,6 +200,8 @@ quarantined_users = {}
 safe_users = set()
 mutes_data = {}         # {"guild_id:user_id": {"had_verified": bool}} — membres actuellement mutés
 backup_meta = {"last": None}
+member_rules = {}                                   # règles personnelles, voir perms
+settings_overrides = {}                             # réglages modifiés avec config
 raid_mode = {"until": 0}                            # fin du mode raid (timestamp)
 automod_settings = {"mode": "on", "rules": {}}      # on, test ou off ; règles désactivées individuellement
 purchase_status = {}    # {"UGC": {"ok": ts, "error": str|None, "error_at": ts, "sale": ts}} — pour status
@@ -249,7 +261,7 @@ LOGGED_ADMIN_COMMANDS = {
     'tempmute', 'unmute', 'safe', 'removesafe', 'TicketCreatingChannel',
     'SetTableChannel', 'AddTableLine', 'SetTableValue', 'RemoveTableValue',
     'GetTableUserValue', 'RemoveTopBoardRobux', 'backup', 'COMMANDSON',
-    'setuprobloxverify', 'setupverify', 'quarantine', 'raidmode', 'automod', 'SetTotalRaised', 'BackupNow', 'BackupRestore', 'ManualLink', 'cashout', 'AdjustInviteBalance', 'ResetInviteFlag',
+    'setuprobloxverify', 'setupverify', 'quarantine', 'raidmode', 'automod', 'perms', 'PermsConfig', 'config', 'SetTotalRaised', 'BackupNow', 'BackupRestore', 'ManualLink', 'cashout', 'AdjustInviteBalance', 'ResetInviteFlag',
     'warn', 'bigwarn', 'unwarn', 'unbigwarn'
 }
 
@@ -470,6 +482,7 @@ def state_view():
         "backup": backup_meta,
         "raid_mode": raid_mode,
         "automod": automod_settings,
+        "settings": settings_overrides,
     }
 
 
@@ -494,6 +507,7 @@ COLLECTIONS = {
     "purchase_items":  lambda: purchase_items,
     "quarantine":      lambda: quarantined_users,
     "safe_users":      lambda: {str(uid): True for uid in safe_users},
+    "member_rules":    lambda: member_rules,
     "state":           state_view,
 }
 
@@ -511,7 +525,7 @@ async def load_data():
     global purchase_counts, purchase_items, quarantined_users, safe_users, purchase_processed_ids
     global purchase_leaderboard_message_ids, total_raised, scoreboard_message_id, backup_meta
     global current_count, last_user_id, active_counting_channel, table_channel_id, table_message_id
-    global raid_mode, automod_settings
+    global raid_mode, automod_settings, settings_overrides, member_rules
 
     d = {}
     for name in COLLECTIONS:
@@ -548,6 +562,9 @@ async def load_data():
     backup_meta = st.get("backup", {"last": None})
     raid_mode = st.get("raid_mode", {"until": 0})
     automod_settings = st.get("automod", {"mode": "on", "rules": {}})
+    settings_overrides = {k: v for k, v in st.get("settings", {}).items() if k in SETTINGS}
+    member_rules = d["member_rules"]
+    apply_settings()
     store.ready = True
 
 
@@ -1027,6 +1044,8 @@ async def global_backup_check(ctx):
         return commands_on_backup
     if store.restoring:
         raise MaintenanceError()
+    if ctx.command and ctx.author.id != OWNER_ID and ctx.command.name in rules_of(ctx.author.id).get("deny", ()):
+        raise DeniedCommand()
     return True
 
 # ==========================================
@@ -1069,6 +1088,9 @@ USAGES = {
     "BackupRestore": "<numéro affiché par BackupList>",
     "quarantine": "(@user) (raison)  — sans argument : liste",
     "raidmode": "(on/off) (minutes)",
+    "perms": "(@user) (exempter/surveiller/autoriser/interdire/normal/limite/reset) (valeur)",
+    "PermsConfig": "(@user)  — panneau graphique",
+    "config": "(réglage) (valeur ou reset)",
     "automod": "(on/test/off) ou (spam/links/invites/mentions) (on/off)",
     # arguments facultatifs
     "invites": "(@user)", "roll": "(nombre de faces)", "rank": "(@user)", "streak": "(@user)",
@@ -1079,7 +1101,7 @@ OWNER_COMMANDS = {
     'AddTableLine', 'SetTableValue', 'RemoveTableValue', 'GetTableUserValue', 'SetTotalRaised',
     'RemoveTopBoardRobux', 'AdjustInviteBalance', 'ResetInviteFlag', 'backup', 'COMMANDSON',
     'status', 'BackupNow', 'BackupList', 'BackupRestore', 'TestError',
-    'quarantine', 'raidmode', 'automod',
+    'quarantine', 'raidmode', 'automod', 'perms', 'PermsConfig', 'config',
 }
 PERMISSION_NAMES = {
     "administrator": "Administrateur", "ban_members": "Bannir des membres", "kick_members": "Expulser des membres",
@@ -1194,6 +1216,11 @@ async def on_command_error(ctx, error):
     if isinstance(error, MaintenanceError):
         return await reply_error(ctx, "⏳ Restauration des données en cours, réessaie dans une minute.")
 
+    if isinstance(error, DeniedCommand):
+        return await reply_error(ctx, "🚫 Tu n'as pas accès à cette commande.")
+    if isinstance(error, HierarchyError):
+        return await reply_error(ctx, "❌ Tu ne peux pas faire ça à quelqu'un qui a un rôle égal ou supérieur au tien.")
+
     if name in OWNER_COMMANDS and ctx.author.id != OWNER_ID and isinstance(error, commands.UserInputError):
         return await reply_error(ctx, "❌ Commande réservée au propriétaire.")
 
@@ -1249,6 +1276,12 @@ async def view_on_error(self, interaction, error, item):
 discord.ui.View.on_error = view_on_error
 
 
+async def modal_on_error(self, interaction, error):
+    await view_on_error(self, interaction, error, None)
+
+discord.ui.Modal.on_error = modal_on_error
+
+
 background_restarts = set()
 
 def guard_loop(loop):
@@ -1267,6 +1300,82 @@ def guard_loop(loop):
         task.add_done_callback(background_restarts.discard)
 
     loop.error(handler)
+
+# ==========================================
+# RÈGLES PERSONNELLES (perms)
+# ==========================================
+# member_rules = {user_id: {"exempt": [...], "strict": [...], "limits": {réglage: valeur}, "allow": [...], "deny": [...]}}
+
+PROTECTIONS = {
+    "everyone": "Peut utiliser @everyone / @here",
+    "spam": "Ignoré par l'anti-spam",
+    "liens": "Peut poster n'importe quel lien",
+    "invitations": "Peut poster des invitations Discord",
+    "pings": "Peut pinguer sans limite",
+    "suppressions": "Peut supprimer salons et rôles en série",
+    "sanctions": "Peut bannir et expulser en série",
+    "webhooks": "Peut créer des webhooks en série",
+    "bots": "Peut ajouter des bots",
+    "purge": "Peut purger des membres",
+}
+RULE_NAMES = {"spam": "spam", "links": "liens", "invites": "invitations", "mentions": "pings"}
+STAFF_COMMANDS = (
+    "setcountchannel", "setscore", "lock", "unlock", "restore", "giveaway", "TicketCreatingChannel", "msgdel",
+    "ban", "tempban", "pardon", "kick", "mute", "tempmute", "unmute", "warn", "bigwarn", "warnings", "unwarn", "unbigwarn",
+)
+TARGET_COMMANDS = {"ban", "tempban", "kick", "mute", "tempmute", "warn", "bigwarn"}
+
+
+class DeniedCommand(commands.CheckFailure):
+    """Commande interdite à ce membre avec perms."""
+
+
+class HierarchyError(commands.CheckFailure):
+    """La cible a un rôle égal ou supérieur."""
+
+
+def rules_of(user_id) -> dict:
+    return member_rules.get(str(user_id), {})
+
+
+def exempt(guild, user_id, name: str) -> bool:
+    """Cette protection ignore-t-elle ce membre ?"""
+    return is_trusted(guild, user_id) or name in rules_of(user_id).get("exempt", ())
+
+
+def rule_value(user_id, key: str):
+    """Valeur d'un réglage pour ce membre : la sienne s'il en a une, sinon la valeur générale."""
+    limits = rules_of(user_id).get("limits", {})
+    return limits[key] if key in limits else setting_get(key)
+
+
+def staff_check(**perms):
+    """Comme has_permissions, mais accepte aussi les membres autorisés avec <aav>perms."""
+    base = commands.has_permissions(**perms).predicate
+
+    async def predicate(ctx):
+        if (ctx.guild and ctx.guild.id == MAIN_SERVER_ID and ctx.command
+                and ctx.command.name in rules_of(ctx.author.id).get("allow", ())):
+            return True
+        return await base(ctx)
+    return commands.check(predicate)
+
+
+def can_act_on(ctx, target) -> bool:
+    """On ne sanctionne pas quelqu'un de rang égal ou supérieur en passant par le bot."""
+    if ctx.author.id in (OWNER_ID, ctx.guild.owner_id):
+        return True
+    if target.id in (OWNER_ID, ctx.guild.owner_id, bot.user.id):
+        return False
+    return ctx.author.top_role > target.top_role
+
+
+@bot.before_invoke
+async def check_target(ctx):
+    if ctx.guild and ctx.command and ctx.command.name in TARGET_COMMANDS:
+        for value in (*ctx.args, *ctx.kwargs.values()):
+            if isinstance(value, discord.Member) and not can_act_on(ctx, value):
+                raise HierarchyError()
 
 # ==========================================
 # STATUS
@@ -1505,6 +1614,8 @@ async def apply_mute(member: discord.Member, reason: str):
 
 async def lift_mute(member: discord.Member, reason: str):
     """Retire Muted et ne rend Membre que si le membre l'avait avant."""
+    automod_muted_at.pop((member.guild.id, member.id), None)
+    automod_recent.pop((member.guild.id, member.id), None)
     guild = member.guild
     muted_role = guild.get_role(MUTED_ROLE_ID)
     verified_role = guild.get_role(ROLE_VERIFIED_ID)
@@ -1632,7 +1743,7 @@ async def apply_bigwarn_sanction(member: discord.Member, big_warn_level: int, re
     key = f"{guild.id}:{member.id}"
 
     if big_warn_level == 1:
-        seconds = 1 * 86400
+        seconds = BIGWARN_MUTE_1
         if guild.get_role(MUTED_ROLE_ID):
             try:
                 await apply_mute(member, f"[Big Warn 1/3] {reason}")
@@ -1643,10 +1754,10 @@ async def apply_bigwarn_sanction(member: discord.Member, big_warn_level: int, re
             "reason": f"Big Warn 1/3 : {reason}", "moderator_id": moderator.id, "username": str(member)
         }
         await save_tempmutes()
-        return "🔇 Mute temporaire de **1 jour** appliqué (Big Warn 1/3)."
+        return f"🔇 Mute temporaire de **{human_time(seconds)}** appliqué (Big Warn 1/3)."
 
     elif big_warn_level == 2:
-        seconds = 3 * 86400
+        seconds = BIGWARN_MUTE_2
         if guild.get_role(MUTED_ROLE_ID):
             try:
                 await apply_mute(member, f"[Big Warn 2/3] {reason}")
@@ -1657,10 +1768,10 @@ async def apply_bigwarn_sanction(member: discord.Member, big_warn_level: int, re
             "reason": f"Big Warn 2/3 : {reason}", "moderator_id": moderator.id, "username": str(member)
         }
         await save_tempmutes()
-        return "🔇 Mute temporaire de **3 jours** appliqué (Big Warn 2/3)."
+        return f"🔇 Mute temporaire de **{human_time(seconds)}** appliqué (Big Warn 2/3)."
 
     elif big_warn_level >= 3:
-        seconds = 31 * 86400
+        seconds = BIGWARN_BAN
         try:
             await member.ban(reason=f"[Big Warn 3/3] {reason}")
         except Exception as e:
@@ -1680,7 +1791,7 @@ async def apply_bigwarn_sanction(member: discord.Member, big_warn_level: int, re
             await save_warn_data()
 
         await track_action(guild, moderator.id, "sanctions")
-        return "🔨 **Ban temporaire de 31 jours** appliqué (Big Warn 3/3). Le cycle de warns a été réinitialisé."
+        return f"🔨 **Ban temporaire de {human_time(seconds)}** appliqué (Big Warn 3/3). Le cycle de warns a été réinitialisé."
 
     return None
 
@@ -2398,16 +2509,17 @@ async def quarantine_by_id(guild, user_id: int, reason: str):
 
 async def track_action(guild, user_id: int, kind: str) -> bool:
     """Compte une action sensible. True si elle déclenche la quarantaine de son auteur."""
-    if is_trusted(guild, user_id):
+    if exempt(guild, user_id, kind):
         return False
-    rule, now = RAID_RULES[kind], time.time()
+    now = time.time()
+    limit, window = rule_value(user_id, f"{kind}.limite"), rule_value(user_id, f"{kind}.temps")
     key = (guild.id, user_id, kind)
-    recent = [t for t in action_tracker.get(key, []) if now - t < rule["window"]] + [now]
+    recent = [t for t in action_tracker.get(key, []) if now - t < window] + [now]
     action_tracker[key] = recent
-    if len(recent) < rule["limit"]:
+    if len(recent) < limit:
         return False
     action_tracker.pop(key, None)
-    await quarantine_by_id(guild, user_id, f"{rule['label']} ({rule['limit']} en moins de {max(1, rule['window'] // 60)} min)")
+    await quarantine_by_id(guild, user_id, f"{RAID_RULES[kind]['label']} ({limit} en moins de {human_time(window)})")
     return True
 
 
@@ -2494,6 +2606,7 @@ async def release_quarantine(guild, user_id: int, reason: str, fallback_roles=()
         except Exception:
             pass
 
+    await reapply_channel_rules(guild, member)
     text = f"✅ {member.mention} est sorti(e) de quarantaine ({len(give)} rôle(s) rendu(s))."
     if refused:
         text += f"\n⚠️ Rôles au-dessus du mien, à rendre à la main : {', '.join(r.name for r in refused)}."
@@ -2505,7 +2618,7 @@ async def release_quarantine(guild, user_id: int, reason: str, fallback_roles=()
 # ==========================================
 
 async def handle_webhook_created(guild, actor_id: int, webhook_id: int):
-    if is_trusted(guild, actor_id):
+    if exempt(guild, actor_id, "webhooks"):
         return
     key = (guild.id, actor_id)
     recent_webhooks[key] = (recent_webhooks.get(key, []) + [webhook_id])[-20:]
@@ -2527,7 +2640,7 @@ async def handle_webhook_created(guild, actor_id: int, webhook_id: int):
 
 
 async def handle_bot_added(guild, actor_id: int, bot_id: int):
-    if is_trusted(guild, actor_id) or bot_id in safe_users:
+    if exempt(guild, actor_id, "bots") or bot_id in safe_users:
         return
     kicked = False
     for wait in (0, 2, 5):      # le bot peut mettre un instant à apparaître
@@ -2557,7 +2670,7 @@ async def on_audit_log_entry_create(entry):
         await track_action(guild, actor_id, "sanctions")
     elif action == A.member_prune:
         removed = getattr(entry.extra, "members_removed", 0) or 0
-        if removed >= PRUNE_LIMIT:
+        if removed >= rule_value(actor_id, "purge.limite") and not exempt(guild, actor_id, "purge"):
             await quarantine_by_id(guild, actor_id, f"purge de {removed} membres")
     elif action == A.webhook_create and entry.target:
         await handle_webhook_created(guild, actor_id, entry.target.id)
@@ -3526,7 +3639,7 @@ async def on_message(message):
         return
 
     has_everyone = message.mention_everyone or "@everyone" in message.content or "@here" in message.content
-    if has_everyone and not is_trusted(message.guild, message.author.id):
+    if has_everyone and not exempt(message.guild, message.author.id, "everyone"):
         now = time.time()
         try:
             await message.delete()
@@ -3534,9 +3647,9 @@ async def on_message(message):
             pass
 
         if message.webhook_id:
-            hits = [t for t in webhook_everyone.get(message.webhook_id, []) if now - t < RAID_WINDOW] + [now]
+            hits = [t for t in webhook_everyone.get(message.webhook_id, []) if now - t < EVERYONE_WINDOW] + [now]
             webhook_everyone[message.webhook_id] = hits
-            if len(hits) >= 2:
+            if len(hits) >= WEBHOOK_EVERYONE_LIMIT:
                 webhook_everyone.pop(message.webhook_id, None)
                 try:
                     for hook in await message.guild.webhooks():
@@ -3548,11 +3661,21 @@ async def on_message(message):
             return
 
         gid, uid = str(message.guild.id), str(message.author.id)
-        hits = [t for t in everyone_tracker.setdefault(gid, {}).get(uid, []) if now - t < RAID_WINDOW] + [now]
+        window = rule_value(message.author.id, "everyone.temps")
+        hits = [t for t in everyone_tracker.setdefault(gid, {}).get(uid, []) if now - t < window] + [now]
         everyone_tracker[gid][uid] = hits
-        if len(hits) >= 4:
+        limit = rule_value(message.author.id, "everyone.limite")
+        if len(hits) >= limit:
             everyone_tracker[gid][uid] = []
             await quarantine_by_id(message.guild, message.author.id, "mentions @everyone répétées")
+        elif EVERYONE_WARN:
+            await automod_log(message, "everyone", f"{len(hits)} sur {limit} avant quarantaine", "Supprimé + averti(e)")
+            try:
+                await message.channel.send(
+                    f"⚠️ {message.author.mention} les mentions everyone et here sont interdites. "
+                    f"Si tu recommences, tu risques la quarantaine.", delete_after=10)
+            except discord.HTTPException:
+                pass
         return
 
     if message.webhook_id:
@@ -4006,11 +4129,11 @@ async def help(ctx):
         f"**{COMMAND_PREFIX}rps @user** : Pierre/Feuille/Ciseaux.\n"
         f"**{COMMAND_PREFIX}tictactoe @user** : Morpion interactif.\n"
         f"**{COMMAND_PREFIX}pendu** : Jeu du pendu.\n"
-        f"**{COMMAND_PREFIX}slots** : Machine à sous (1 fois/10 min).\n"
+        f"**{COMMAND_PREFIX}slots** : Machine à sous (1 fois/{human_time(SLOTS_COOLDOWN)}).\n"
         f"**{COMMAND_PREFIX}roll [faces]** : Lance un dé à N faces.\n"
         f"**{COMMAND_PREFIX}coinflip** : Pile ou face.\n"
         f"**{COMMAND_PREFIX}8ball [question]** : La boule magique.\n"
-        f"**{COMMAND_PREFIX}roulette** : 1/6 de te faire muter 2 min.\n"
+        f"**{COMMAND_PREFIX}roulette** : 1/6 de te faire muter {human_time(ROULETTE_MUTE)}.\n"
         f"**{COMMAND_PREFIX}ship @user1 @user2** : Compatibilité entre deux membres.\n"
         f"**{COMMAND_PREFIX}howgay @user** : Gaymètre (pour rire)."
     ), inline=False)
@@ -4063,7 +4186,7 @@ async def help(ctx):
             f"**{COMMAND_PREFIX}warnings @user** : Voir l'historique des warns d'un membre.\n"
             f"**{COMMAND_PREFIX}unwarn @user** : Retire le dernier warn simple.\n"
             f"**{COMMAND_PREFIX}unbigwarn @user** : Retire le dernier big warn (ne défait pas la sanction).\n"
-            f"  └ Big Warn 1 = mute 1j · Big Warn 2 = mute 3j · Big Warn 3 = ban 31j + reset du cycle."
+            f"  └ Big Warn 1 = mute {human_time(BIGWARN_MUTE_1)} · 2 = mute {human_time(BIGWARN_MUTE_2)} · 3 = ban {human_time(BIGWARN_BAN)} + reset du cycle."
         ), inline=False)
 
     if is_owner:
@@ -4072,6 +4195,8 @@ async def help(ctx):
             f"**{COMMAND_PREFIX}quarantine (@user)** : Met en quarantaine ; sans argument, affiche la liste.\n"
             f"**{COMMAND_PREFIX}safe @user** : Lève la quarantaine (la personne doit être sur le serveur) + whiteliste.\n"
             f"**{COMMAND_PREFIX}removesafe @user** : Remet sous surveillance anti-raid.\n"
+            f"**{COMMAND_PREFIX}PermsConfig (@user)** : Panneau graphique (protections, limites, commandes, rôles, salons).\n"
+            f"**{COMMAND_PREFIX}perms / config** : La même chose en texte.\n"
             f"**{COMMAND_PREFIX}raidmode (on/off) (min)** : Mode raid.\n"
             f"**{COMMAND_PREFIX}automod (on/test/off)** : Réglages de l'automod.\n"
             f"→ Restauration des rôles via bouton dans <#{ROLE_BACKUP_CHANNEL_ID}>."
@@ -4267,7 +4392,7 @@ async def score(ctx):
     await ctx.send(f"Score actuel : **{current_count}**")
 
 @bot.command()
-@commands.has_permissions(administrator=True)
+@staff_check(administrator=True)
 async def setcountchannel(ctx):
     global active_counting_channel
     active_counting_channel = ctx.channel.id
@@ -4275,7 +4400,7 @@ async def setcountchannel(ctx):
     await ctx.send("✅ Salon de comptage défini.")
 
 @bot.command()
-@commands.has_permissions(administrator=True)
+@staff_check(administrator=True)
 async def setscore(ctx, number: int):
     global current_count, last_user_id
     current_count = number
@@ -4284,19 +4409,19 @@ async def setscore(ctx, number: int):
     await ctx.send(f"✅ Score fixé à {number}.")
 
 @bot.command()
-@commands.has_permissions(administrator=True)
+@staff_check(administrator=True)
 async def lock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=False)
     await ctx.send("🔒 Salon verrouillé.")
 
 @bot.command()
-@commands.has_permissions(administrator=True)
+@staff_check(administrator=True)
 async def unlock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=True)
     await ctx.send("🔓 Salon déverrouillé.")
 
 @bot.command()
-@commands.has_permissions(administrator=True)
+@staff_check(administrator=True)
 async def restore(ctx):
     new = await ctx.channel.clone()
     await ctx.channel.delete()
@@ -4304,7 +4429,7 @@ async def restore(ctx):
     await track_action(ctx.guild, ctx.author.id, "suppressions")
 
 @bot.command()
-@commands.has_permissions(administrator=True)
+@staff_check(administrator=True)
 async def giveaway(ctx, *, args):
     m = re.findall(r'\[(.*?)\]', args)
     if len(m) < 4:
@@ -4341,7 +4466,7 @@ async def giveaway(ctx, *, args):
 # --- Modération ---
 
 @bot.command()
-@commands.has_permissions(manage_messages=True)
+@staff_check(manage_messages=True)
 async def msgdel(ctx, number: int, user: discord.Member = None):
     await ctx.message.delete()
 
@@ -4375,7 +4500,7 @@ async def msgdel(ctx, number: int, user: discord.Member = None):
     await confirm.delete()
 
 @bot.command()
-@commands.has_permissions(ban_members=True)
+@staff_check(ban_members=True)
 async def ban(ctx, user: discord.Member, duration: int, *, reason: str = "Aucune raison fournie"):
     end_time = time.time() + duration * 60 if duration > 0 else None
 
@@ -4407,7 +4532,7 @@ async def ban(ctx, user: discord.Member, duration: int, *, reason: str = "Aucune
     await track_action(ctx.guild, ctx.author.id, "sanctions")
 
 @bot.command()
-@commands.has_permissions(ban_members=True)
+@staff_check(ban_members=True)
 async def tempban(ctx, user: discord.Member, duration: str, *, reason: str = "Aucune raison fournie"):
     """
     Ban temporaire.
@@ -4461,7 +4586,7 @@ async def tempban(ctx, user: discord.Member, duration: str, *, reason: str = "Au
     await track_action(ctx.guild, ctx.author.id, "sanctions")
 
 @bot.command()
-@commands.has_permissions(ban_members=True)
+@staff_check(ban_members=True)
 async def pardon(ctx, user: discord.User):
     try:
         await ctx.guild.unban(user, reason=f"Pardonné par {ctx.author}")
@@ -4484,7 +4609,7 @@ async def pardon(ctx, user: discord.User):
     await ctx.send(f"✅ {user} a été débanni.")
 
 @bot.command()
-@commands.has_permissions(kick_members=True)
+@staff_check(kick_members=True)
 async def kick(ctx, user: discord.Member, *, reason: str = "Aucune raison fournie"):
     try:
         await user.kick(reason=reason)
@@ -4502,7 +4627,7 @@ async def kick(ctx, user: discord.Member, *, reason: str = "Aucune raison fourni
     await track_action(ctx.guild, ctx.author.id, "sanctions")
 
 @bot.command()
-@commands.has_permissions(manage_roles=True)
+@staff_check(manage_roles=True)
 async def mute(ctx, user: discord.Member, *, reason: str = "Aucune raison fournie"):
     muted_role = ctx.guild.get_role(MUTED_ROLE_ID)
 
@@ -4528,7 +4653,7 @@ async def mute(ctx, user: discord.Member, *, reason: str = "Aucune raison fourni
     await ctx.send(f"🔇 {user.mention} mute. Raison : {reason}")
 
 @bot.command()
-@commands.has_permissions(manage_roles=True)
+@staff_check(manage_roles=True)
 async def tempmute(ctx, user: discord.Member, duration: str, *, reason: str = "Aucune raison fournie"):
     """
     Mute temporaire.
@@ -4586,7 +4711,7 @@ async def tempmute(ctx, user: discord.Member, duration: str, *, reason: str = "A
     )
 
 @bot.command()
-@commands.has_permissions(manage_roles=True)
+@staff_check(manage_roles=True)
 async def unmute(ctx, user: discord.Member):
     muted_role = ctx.guild.get_role(MUTED_ROLE_ID)
 
@@ -4639,7 +4764,7 @@ async def removesafe(ctx, user: discord.User):
 # --- Tickets ---
 
 @bot.command()
-@commands.has_permissions(administrator=True)
+@staff_check(administrator=True)
 async def TicketCreatingChannel(ctx, *, args):
     m = re.findall(r'\[(.*?)\]', args)
     if len(m) < 5:
@@ -5142,7 +5267,7 @@ async def ResetInviteFlag(ctx, user: discord.Member):
 # ==========================================
 
 @bot.command()
-@commands.has_permissions(kick_members=True)
+@staff_check(kick_members=True)
 async def warn(ctx, user: discord.Member, *, reason: str = "Aucune raison fournie"):
     key = f"{ctx.guild.id}:{user.id}"
     entry = warn_data.get(key, {"warns": 0, "last_warn_at": 0, "big_warns": 0, "last_bigwarn_at": 0, "history": []})
@@ -5162,7 +5287,7 @@ async def warn(ctx, user: discord.Member, *, reason: str = "Aucune raison fourni
         entry["big_warns"] = entry.get("big_warns", 0) + 1
         entry["last_bigwarn_at"] = now
         entry["history"].append({
-            "type": "bigwarn", "reason": f"Escalade automatique (3 warns) — {reason}",
+            "type": "bigwarn", "reason": f"Escalade automatique ({WARNS_PER_BIGWARN} warns) — {reason}",
             "moderator_id": ctx.author.id, "at": now_str
         })
         escalated = True
@@ -5185,18 +5310,18 @@ async def warn(ctx, user: discord.Member, *, reason: str = "Aucune raison fourni
         if escalated:
             embed.add_field(
                 name="⚠️ Escalade automatique",
-                value=f"3 warns atteints → Big Warn déclenché.\n{sanction_text or ''}",
+                value=f"{WARNS_PER_BIGWARN} warns atteints → Big Warn déclenché.\n{sanction_text or ''}",
                 inline=False
             )
         await log_chan.send(embed=embed)
 
     if escalated:
-        await ctx.send(f"⚠️ {user.mention} a atteint 3 warns → **Big Warn automatique** déclenché.\n{sanction_text}")
+        await ctx.send(f"⚠️ {user.mention} a atteint {WARNS_PER_BIGWARN} warns → **Big Warn automatique** déclenché.\n{sanction_text}")
     else:
         await ctx.send(f"⚠️ {user.mention} averti ({entry['warns']}/{WARNS_PER_BIGWARN} avant big warn). Raison : {reason}")
 
 @bot.command()
-@commands.has_permissions(ban_members=True)
+@staff_check(ban_members=True)
 async def bigwarn(ctx, user: discord.Member, *, reason: str = "Aucune raison fournie"):
     key = f"{ctx.guild.id}:{user.id}"
     entry = warn_data.get(key, {"warns": 0, "last_warn_at": 0, "big_warns": 0, "last_bigwarn_at": 0, "history": []})
@@ -5228,7 +5353,7 @@ async def bigwarn(ctx, user: discord.Member, *, reason: str = "Aucune raison fou
     await ctx.send(f"🚨 Big Warn direct appliqué à {user.mention} ({entry['big_warns']}/3).\n{sanction_text}")
 
 @bot.command()
-@commands.has_permissions(kick_members=True)
+@staff_check(kick_members=True)
 async def warnings(ctx, user: discord.Member):
     key = f"{ctx.guild.id}:{user.id}"
     entry = warn_data.get(key, {"warns": 0, "big_warns": 0, "history": []})
@@ -5251,7 +5376,7 @@ async def warnings(ctx, user: discord.Member):
     await ctx.send(embed=embed)
 
 @bot.command()
-@commands.has_permissions(kick_members=True)
+@staff_check(kick_members=True)
 async def unwarn(ctx, user: discord.Member):
     key = f"{ctx.guild.id}:{user.id}"
     entry = warn_data.get(key)
@@ -5268,7 +5393,7 @@ async def unwarn(ctx, user: discord.Member):
     await ctx.send(f"✅ Un warn simple retiré à {user.mention}. Nouveau total : {entry['warns']}/{WARNS_PER_BIGWARN}.")
 
 @bot.command()
-@commands.has_permissions(ban_members=True)
+@staff_check(ban_members=True)
 async def unbigwarn(ctx, user: discord.Member):
     key = f"{ctx.guild.id}:{user.id}"
     entry = warn_data.get(key)
@@ -5422,12 +5547,12 @@ async def roulette(ctx):
                     return await ctx.send(f"💀 **BANG !** ... mais je ne peux pas muter {ctx.author.mention}.")
             # Fin du mute gérée par check_tempmutes : fonctionne même après un redémarrage
             tempmute_data[key] = {
-                "user_id": ctx.author.id, "guild_id": ctx.guild.id, "end_time": time.time() + 120,
+                "user_id": ctx.author.id, "guild_id": ctx.guild.id, "end_time": time.time() + ROULETTE_MUTE,
                 "reason": "Roulette russe", "moderator_id": bot.user.id, "username": str(ctx.author)
             }
             await save_tempmutes()
             await ctx.send(
-                f"💀 **BANG !** {ctx.author.mention} est muté pendant 2 minutes... "
+                f"💀 **BANG !** {ctx.author.mention} est muté pendant {human_time(ROULETTE_MUTE)}... "
                 f"Pas de chance !"
             )
         else:
@@ -5590,7 +5715,7 @@ async def top3(ctx):
 async def slots(ctx):
     uid = str(ctx.author.id)
     now = time.time()
-    cooldown = 600
+    cooldown = SLOTS_COOLDOWN
     last_used = slots_cooldowns.get(uid, 0)
     remaining = cooldown - (now - last_used)
 
@@ -5636,7 +5761,7 @@ async def slots(ctx):
 
     embed = discord.Embed(title="🎰 Machine à sous", color=discord.Color.gold())
     embed.description = f"# {s1} {s2} {s3}\n{result}"
-    embed.set_footer(text="Prochain tour dans 10 minutes")
+    embed.set_footer(text=f"Prochain tour dans {human_time(SLOTS_COOLDOWN)}")
     await ctx.send(embed=embed)
 
 @bot.command()
@@ -6023,11 +6148,13 @@ async def backup(ctx):
 # ==========================================
 
 AUTOMOD_RULES = {"spam": "Spam", "links": "Liens dangereux", "invites": "Invitations Discord", "mentions": "Mentions en masse"}
-SPAM_WARN = 4                               # avertissement à partir du 4e message
+SPAM_WARN = 4                               # avertissement au 4e message en 6 s
 SPAM_MESSAGES, SPAM_SECONDS = 6, 6          # mute au 6e message en 6 s (1 message par seconde)
 SPAM_DUPLICATES, SPAM_DUP_SECONDS = 6, 30   # mute à la 6e fois du même message en 30 s
 SPAM_WARN_DELAY = 30                        # au plus un avertissement toutes les 30 s par membre
-MAX_USER_MENTIONS, MAX_ROLE_MENTIONS = 3, 3
+MAX_USER_MENTIONS, MAX_ROLE_MENTIONS = 3, 3     # dans un même message
+PING_LIMIT, PING_SECONDS = 3, 15            # pings répartis sur plusieurs messages
+AFTER_MUTE_SECONDS = 10                     # messages partis pendant que le mute s'applique : supprimés aussi
 SPAM_MUTE, SCAM_MUTE, STRIKE_MUTE = 300, 3600, 600     # durées de mute en secondes
 STRIKES_BEFORE_MUTE, STRIKE_WINDOW = 3, 3600
 
@@ -6054,6 +6181,8 @@ INVITE_RE = re.compile(r"(discord(?:app)?\.com/invite|discord\.gg|dsc\.gg|discor
 FREE_RE = re.compile(r"\b(free|gratuits?|gagne[rz]?|claim|get)\b.{0,25}\b(robux|nitro)\b", re.I | re.S)
 
 automod_recent = {}         # {(guild_id, user_id): [(ts, salon, message_id, texte)]}
+automod_pings = {}          # {(guild_id, user_id): [(ts, salon, message_id, nombre de pings)]}
+automod_muted_at = {}       # {(guild_id, user_id): heure du dernier mute automod}
 automod_warned = {}         # {(guild_id, user_id): dernier avertissement de spam}
 automod_strikes = {}        # {(guild_id, user_id): [timestamps]}
 automod_deleted = []        # derniers messages supprimés par l'automod (pas recopiés dans les logs de messages)
@@ -6148,24 +6277,67 @@ async def foreign_invite(guild, content: str):
 
 def spam_verdict(message):
     """("mute", [(salon, id)]) si c'est du spam, ("warn", []) si ça commence à l'être, sinon None."""
-    key, now = (message.guild.id, message.author.id), time.time()
+    key = (message.guild.id, message.author.id)
+    now = message.created_at.timestamp()    # heure d'envoi réelle, insensible aux ralentissements
     text = " ".join(message.content.lower().split())
     if len(automod_recent) > 2000:
         automod_recent.clear()
-    recent = [r for r in automod_recent.get(key, []) if now - r[0] < SPAM_DUP_SECONDS]
+    val = lambda name: rule_value(message.author.id, f"spam.{name}")
+    window, dup_window = val("temps"), val("repetes_temps")
+    recent = [r for r in automod_recent.get(key, []) if now - r[0] < max(window, dup_window)]
     recent.append((now, message.channel, message.id, text))
     automod_recent[key] = recent[-30:]
-    fast = [r for r in recent if now - r[0] < SPAM_SECONDS]
+    fast = [r for r in recent if now - r[0] < window]
     same = []
     if len(text) >= 5 and not text.startswith(COMMAND_PREFIX):
-        same = [r for r in recent if r[3] == text]
-    for found, limit in ((fast, SPAM_MESSAGES), (same, SPAM_DUPLICATES)):
+        same = [r for r in recent if r[3] == text and now - r[0] < dup_window]
+    for found, limit in ((fast, val("limite")), (same, val("repetes"))):
         if len(found) >= limit:
             automod_recent.pop(key, None)
             return "mute", [(r[1], r[2]) for r in found]
-    if max(len(fast), len(same)) >= SPAM_WARN:
+    if max(len(fast), len(same)) >= val("avertir"):
         return "warn", []
     return None
+
+
+def ping_verdict(message, count: int):
+    """Messages à supprimer si le membre enchaîne les pings sur plusieurs messages, sinon None."""
+    if not count or message.content.startswith(COMMAND_PREFIX):
+        return None
+    key, now = (message.guild.id, message.author.id), message.created_at.timestamp()
+    if len(automod_pings) > 2000:
+        automod_pings.clear()
+    recent = [p for p in automod_pings.get(key, []) if now - p[0] < rule_value(message.author.id, "pings.temps")]
+    recent.append((now, message.channel, message.id, count))
+    automod_pings[key] = recent[-30:]
+    if sum(p[3] for p in recent) >= rule_value(message.author.id, "pings.limite") and len(recent) > 1:
+        automod_pings.pop(key, None)
+        return [(p[1], p[2]) for p in recent]
+    return None
+
+
+async def automod_delete(targets) -> int:
+    """Supprime des messages. Retourne le nombre de suppressions refusées par Discord."""
+    by_channel, refused = {}, 0
+    for channel, mid in targets:
+        by_channel.setdefault(channel, []).append(mid)
+        automod_deleted.append(mid)
+    del automod_deleted[:-300]
+    for channel, ids in by_channel.items():
+        if len(ids) > 1:
+            try:
+                await channel.delete_messages([discord.Object(i) for i in ids])
+                continue
+            except Exception:
+                pass        # on réessaie un par un
+        for mid in ids:
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.NotFound:
+                pass        # déjà supprimé
+            except Exception:
+                refused += 1
+    return refused
 
 
 async def spam_warning(message):
@@ -6178,39 +6350,43 @@ async def spam_warning(message):
     automod_warned[key] = now
     if automod_settings["mode"] == "test":
         return await automod_log(message, "spam", "avertissement", "Mode test : rien n'a été fait")
-    await automod_log(message, "spam", f"{SPAM_WARN} messages", "Averti(e)")
+    await automod_log(message, "spam", f"{rule_value(message.author.id, 'spam.avertir')} messages", "Averti(e)")
     try:
         await message.channel.send(
             f"⚠️ {message.author.mention} doucement ! Si tu continues à spammer, tu seras muté(e) "
-            f"{SPAM_MUTE // 60} minutes.", delete_after=10)
+            f"{human_time(rule_value(message.author.id, 'spam.mute'))}.", delete_after=10)
     except discord.HTTPException:
         pass
 
 
-async def automod_verdict(message, edited: bool):
-    """(règle, détail, mute en secondes, messages à supprimer) ou None."""
-    rules = automod_settings["rules"]
+async def automod_verdict(message, edited: bool, active):
+    """(règle, détail, mute en secondes, messages à supprimer) ou None. active(règle) : s'applique à ce membre ?"""
+    uid = message.author.id
     in_ticket = (getattr(message.channel, "topic", None) or "").startswith("TICKET|")
     own = [(message.channel, message.id)]
-    if rules.get("links", True):
+    if active("links"):
         found = judge_message_links(message.content)
         if found:
-            return "links", found[1], SCAM_MUTE if found[0] == "scam" else 0, own
-    if rules.get("invites", True) and not in_ticket:
+            return "links", found[1], rule_value(uid, "liens.mute") if found[0] == "scam" else 0, own
+    if active("invites") and not in_ticket:
         invite = await foreign_invite(message.guild, message.content)
         if invite:
             return "invites", invite, 0, own
-    if rules.get("mentions", True) and not in_ticket:
+    if active("mentions") and not in_ticket:
         replied = getattr(getattr(message.reference, "resolved", None), "author", None)
         users = {u.id for u in message.mentions} - {message.author.id, getattr(replied, "id", None)}
-        if len(users) >= MAX_USER_MENTIONS or len(message.role_mentions) >= MAX_ROLE_MENTIONS:
+        if len(users) >= rule_value(uid, "pings.message") or len(message.role_mentions) >= rule_value(uid, "pings.roles"):
             return "mentions", f"{len(users)} membres, {len(message.role_mentions)} rôles", 0, own
-    if rules.get("spam", True) and not edited:
+        if not edited:
+            pings = ping_verdict(message, len(users) + len(message.role_mentions))
+            if pings:
+                return "mentions", f"pings répétés sur {len(pings)} messages", 0, pings
+    if active("spam") and not edited:
         spam = spam_verdict(message)
         if spam and spam[0] == "warn":
             await spam_warning(message)
         elif spam:
-            return "spam", f"{len(spam[1])} messages", SPAM_MUTE, spam[1]
+            return "spam", f"{len(spam[1])} messages", rule_value(uid, "spam.mute"), spam[1]
     return None
 
 
@@ -6235,7 +6411,7 @@ async def automod_log(message, rule: str, detail: str, action: str):
     chan = bot.get_channel(AUTOMOD_LOG_CHANNEL_ID) or bot.get_channel(MESSAGES_LOG_CHANNEL_ID)
     if not chan:
         return
-    embed = discord.Embed(title=f"🛡️ Automod — {AUTOMOD_RULES[rule]}", color=discord.Color.orange(), timestamp=discord.utils.utcnow())
+    embed = discord.Embed(title=f"🛡️ Automod — {AUTOMOD_RULES.get(rule, rule)}", color=discord.Color.orange(), timestamp=discord.utils.utcnow())
     embed.add_field(name="Membre", value=f"{message.author.mention} (`{message.author.id}`)", inline=True)
     embed.add_field(name="Salon", value=message.channel.mention, inline=True)
     embed.add_field(name="Action", value=action, inline=True)
@@ -6255,9 +6431,24 @@ async def automod_check(message, edited: bool = False) -> bool:
     if automod_settings["mode"] == "off" or guild.id != MAIN_SERVER_ID:
         return False
     perms = getattr(member, "guild_permissions", None)
-    if perms is None or member.bot or perms.administrator or perms.manage_messages or is_trusted(guild, member.id):
+    if perms is None or member.bot or is_trusted(guild, member.id):
         return False
-    verdict = await automod_verdict(message, edited)
+    staff = perms.administrator or perms.manage_messages
+    own_rules = rules_of(member.id)
+    if staff and not own_rules.get("strict"):
+        return False
+
+    def active(rule):
+        if not automod_settings["rules"].get(rule, True):
+            return False
+        name = RULE_NAMES[rule]
+        return name in own_rules.get("strict", ()) if staff else name not in own_rules.get("exempt", ())
+
+    if automod_settings["mode"] == "on" and time.time() - automod_muted_at.get((guild.id, member.id), 0) < AFTER_MUTE_SECONDS:
+        if is_muted(member.id, guild.id):
+            await automod_delete([(message.channel, message.id)])
+            return True
+    verdict = await automod_verdict(message, edited, active)
     if not verdict:
         return False
     rule, detail, mute_seconds, targets = verdict
@@ -6266,32 +6457,31 @@ async def automod_check(message, edited: bool = False) -> bool:
         await automod_log(message, rule, detail, "Mode test : rien n'a été fait")
         return False
 
-    by_channel = {}
-    for channel, mid in targets:
-        by_channel.setdefault(channel, []).append(mid)
-        automod_deleted.append(mid)
-    del automod_deleted[:-300]
-    for channel, ids in by_channel.items():
-        try:
-            if len(ids) == 1:
-                await channel.get_partial_message(ids[0]).delete()
-            else:
-                await channel.delete_messages([discord.Object(i) for i in ids])
-        except discord.HTTPException:
-            pass
+    refused = await automod_delete(targets)
 
     if not mute_seconds:
         key, now = (guild.id, member.id), time.time()
-        strikes = [t for t in automod_strikes.get(key, []) if now - t < STRIKE_WINDOW] + [now]
+        strikes = [t for t in automod_strikes.get(key, []) if now - t < rule_value(member.id, "fautes.temps")] + [now]
         automod_strikes[key] = strikes
-        if len(strikes) >= STRIKES_BEFORE_MUTE:
+        if len(strikes) >= rule_value(member.id, "fautes.limite"):
             automod_strikes.pop(key, None)
-            mute_seconds = STRIKE_MUTE
-    muted = bool(mute_seconds) and await automod_mute(member, mute_seconds, AUTOMOD_RULES[rule])
-    action = f"Supprimé + mute {format_duration(mute_seconds)}" if muted else "Supprimé"
-    await automod_log(message, rule, detail, action)
+            mute_seconds = rule_value(member.id, "fautes.mute")
+    muted = False
+    if mute_seconds:
+        if len(automod_muted_at) > 2000:
+            automod_muted_at.clear()
+        automod_muted_at[(guild.id, member.id)] = time.time()
+        muted = await automod_mute(member, mute_seconds, AUTOMOD_RULES[rule])
+        if not muted:
+            automod_muted_at.pop((guild.id, member.id), None)
+    done = f"🆘 {refused} message(s) non supprimé(s) : donne-moi **Gérer les messages** ici" if refused else "Supprimé"
+    if muted:
+        done += f" + mute {human_time(mute_seconds)}"
+    elif mute_seconds:
+        done += " — 🆘 mute impossible (rôle Muted absent ou au-dessus du mien)"
+    await automod_log(message, rule, detail, done)
     try:
-        notice = f"🔇 muté {format_duration(mute_seconds)}" if muted else "⚠️ message supprimé"
+        notice = f"🔇 muté {human_time(mute_seconds)}" if muted else "⚠️ message supprimé"
         await message.channel.send(f"{member.mention} {notice} : {AUTOMOD_RULES[rule].lower()}.", delete_after=10)
     except discord.HTTPException:
         pass
@@ -6325,11 +6515,12 @@ async def quarantine(ctx, user: discord.Member = None, *, reason: str = "décisi
 
 
 @bot.command()
-async def raidmode(ctx, value: str = None, minutes: int = RAID_MODE_MINUTES):
+async def raidmode(ctx, value: str = None, minutes: int = None):
     if ctx.author.id != OWNER_ID:
         return await ctx.send("❌ Commande réservée au propriétaire.")
     value = (value or "").lower()
     if value == "on":
+        minutes = RAID_MODE_MINUTES if minutes is None else minutes
         if not 1 <= minutes <= 1440:
             return await ctx.send("❌ La durée doit être entre 1 et 1440 minutes.")
         await start_raid_mode(minutes, "activé par le propriétaire")
@@ -6362,6 +6553,1123 @@ async def automod(ctx, what: str = None, value: str = None):
     embed = discord.Embed(title="🛡️ Automod", description=f"Mode : **{labels[automod_settings['mode']]}**\n\n{rules}", color=discord.Color.blurple())
     embed.set_footer(text=command_usage(ctx.command))
     await ctx.send(embed=embed)
+
+# ==========================================
+# RÉGLAGES GÉNÉRAUX (config)
+# ==========================================
+
+class Setting:
+    def __init__(self, label, kind, path, lo, hi, personal=False):
+        # kind : n = nombre, s = durée (secondes), min = durée (minutes), j = jours, b = oui/non
+        self.label, self.kind, self.path, self.lo, self.hi, self.personal = label, kind, path, lo, hi, personal
+
+
+DAY = 86400
+SETTINGS = {
+    "everyone.limite":      Setting("@everyone avant quarantaine", "n", ("EVERYONE_LIMIT",), 1, 20, True),
+    "everyone.temps":       Setting("Durée sur laquelle on compte", "s", ("EVERYONE_WINDOW",), 10, DAY, True),
+    "everyone.avertir":     Setting("Avertir dans le salon et automod-logs", "b", ("EVERYONE_WARN",), 0, 1),
+    "everyone.webhook":     Setting("@everyone d'un webhook avant sa suppression", "n", ("WEBHOOK_EVERYONE_LIMIT",), 1, 10),
+    "suppressions.limite":  Setting("Salons/rôles supprimés avant quarantaine", "n", ("RAID_RULES", "suppressions", "limit"), 1, 50, True),
+    "suppressions.temps":   Setting("Durée sur laquelle on compte", "s", ("RAID_RULES", "suppressions", "window"), 10, DAY, True),
+    "sanctions.limite":     Setting("Bans/kicks avant quarantaine", "n", ("RAID_RULES", "sanctions", "limit"), 1, 100, True),
+    "sanctions.temps":      Setting("Durée sur laquelle on compte", "s", ("RAID_RULES", "sanctions", "window"), 10, DAY, True),
+    "webhooks.limite":      Setting("Webhooks créés avant quarantaine", "n", ("RAID_RULES", "webhooks", "limit"), 1, 50, True),
+    "webhooks.temps":       Setting("Durée sur laquelle on compte", "s", ("RAID_RULES", "webhooks", "window"), 10, DAY, True),
+    "bots.limite":          Setting("Bots ajoutés avant quarantaine", "n", ("RAID_RULES", "bots", "limit"), 1, 20, True),
+    "bots.temps":           Setting("Durée sur laquelle on compte", "s", ("RAID_RULES", "bots", "window"), 10, DAY, True),
+    "purge.limite":         Setting("Membres purgés avant quarantaine", "n", ("PRUNE_LIMIT",), 1, 1000, True),
+    "spam.avertir":         Setting("Messages avant l'avertissement", "n", ("SPAM_WARN",), 2, 24, True),
+    "spam.limite":          Setting("Messages avant le mute", "n", ("SPAM_MESSAGES",), 3, 25, True),
+    "spam.temps":           Setting("Durée sur laquelle on compte", "s", ("SPAM_SECONDS",), 2, 60, True),
+    "spam.repetes":         Setting("Messages identiques avant le mute", "n", ("SPAM_DUPLICATES",), 3, 25, True),
+    "spam.repetes_temps":   Setting("Durée pour les messages identiques", "s", ("SPAM_DUP_SECONDS",), 5, 300, True),
+    "spam.mute":            Setting("Durée du mute", "s", ("SPAM_MUTE",), 10, 28 * DAY, True),
+    "pings.message":        Setting("Membres pingués dans un message", "n", ("MAX_USER_MENTIONS",), 1, 50, True),
+    "pings.roles":          Setting("Rôles pingués dans un message", "n", ("MAX_ROLE_MENTIONS",), 1, 50, True),
+    "pings.limite":         Setting("Pings sur plusieurs messages", "n", ("PING_LIMIT",), 2, 50, True),
+    "pings.temps":          Setting("Durée sur laquelle on compte", "s", ("PING_SECONDS",), 2, 600, True),
+    "liens.mute":           Setting("Mute pour un lien d'arnaque", "s", ("SCAM_MUTE",), 10, 28 * DAY, True),
+    "fautes.limite":        Setting("Suppressions automod avant mute", "n", ("STRIKES_BEFORE_MUTE",), 1, 20, True),
+    "fautes.temps":         Setting("Durée sur laquelle on compte", "s", ("STRIKE_WINDOW",), 60, 7 * DAY, True),
+    "fautes.mute":          Setting("Durée du mute", "s", ("STRIKE_MUTE",), 10, 28 * DAY, True),
+    "arrivees.limite":      Setting("Arrivées avant l'alerte", "n", ("JOIN_RAID_LIMIT",), 3, 200),
+    "arrivees.temps":       Setting("Durée sur laquelle on compte", "s", ("JOIN_RAID_WINDOW",), 5, 3600),
+    "arrivees.auto":        Setting("Mode raid automatique", "b", ("JOIN_RAID_AUTO",), 0, 1),
+    "raid.duree":           Setting("Durée du mode raid", "min", ("RAID_MODE_MINUTES",), 1, 1440),
+    "raid.age":             Setting("Âge minimum du compte en mode raid", "j", ("RAID_MIN_ACCOUNT_DAYS",), 0, 365),
+    "warns.limite":         Setting("Warns pour un big warn", "n", ("WARNS_PER_BIGWARN",), 1, 10),
+    "warns.expiration":     Setting("Expiration d'un warn", "j", ("WARN_SIMPLE_EXPIRY_DAYS",), 1, 365),
+    "bigwarn.expiration":   Setting("Expiration d'un big warn", "j", ("BIGWARN_EXPIRY_DAYS",), 1, 730),
+    "bigwarn.mute1":        Setting("Mute du 1er big warn", "s", ("BIGWARN_MUTE_1",), 60, 365 * DAY),
+    "bigwarn.mute2":        Setting("Mute du 2e big warn", "s", ("BIGWARN_MUTE_2",), 60, 365 * DAY),
+    "bigwarn.ban":          Setting("Ban du 3e big warn", "s", ("BIGWARN_BAN",), 60, 365 * DAY),
+    "invites.recompense":   Setting("Robux par invitation", "n", ("INVITE_REWARD_PER_INVITE",), 0, 1000),
+    "invites.minimum":      Setting("Minimum pour un cashout", "n", ("INVITE_CASHOUT_MINIMUM",), 1, 100000),
+    "invites.age":          Setting("Âge minimum du compte invité", "j", ("INVITE_MIN_ACCOUNT_AGE_DAYS",), 0, 365),
+    "xp.min":               Setting("XP minimum par message", "n", ("XP_MIN",), 0, 1000),
+    "xp.max":               Setting("XP maximum par message", "n", ("XP_MAX",), 0, 1000),
+    "xp.cooldown":          Setting("Délai entre deux gains", "s", ("XP_COOLDOWN",), 1, 3600),
+    "jeux.slots":           Setting("Délai entre deux slots", "s", ("SLOTS_COOLDOWN",), 1, DAY),
+    "jeux.roulette":        Setting("Mute de la roulette", "s", ("ROULETTE_MUTE",), 10, DAY),
+}
+SETTING_GROUPS = {
+    "everyone": "📢 @everyone", "suppressions": "🗑️ Suppressions", "sanctions": "🔨 Bans et kicks", "webhooks": "🪝 Webhooks",
+    "bots": "🤖 Bots", "purge": "🧹 Purge", "spam": "💬 Spam", "pings": "🔔 Pings", "liens": "🔗 Liens",
+    "fautes": "⚠️ Fautes automod", "arrivees": "👥 Arrivées", "raid": "🛡️ Mode raid", "warns": "⚠️ Warns",
+    "bigwarn": "🚨 Big warns", "invites": "📨 Invitations", "xp": "📊 XP", "jeux": "🎮 Jeux",
+}
+TIME_UNITS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "j": DAY, "d": DAY}
+
+
+def setting_get(key: str):
+    path = SETTINGS[key].path
+    value = globals()[path[0]]
+    for part in path[1:]:
+        value = value[part]
+    return value
+
+
+def setting_put(key: str, value):
+    path = SETTINGS[key].path
+    if len(path) == 1:
+        globals()[path[0]] = value
+        return
+    target = globals()[path[0]]
+    for part in path[1:-1]:
+        target = target[part]
+    target[path[-1]] = value
+
+
+DEFAULT_SETTINGS = {key: setting_get(key) for key in SETTINGS}
+
+
+def apply_settings():
+    """Applique les réglages enregistrés (valeurs d'origine pour les autres)."""
+    for key, default in DEFAULT_SETTINGS.items():
+        setting_put(key, settings_overrides.get(key, default))
+
+
+def human_time(seconds: int) -> str:
+    seconds = int(seconds)
+    parts = []
+    for size, unit in ((DAY, "j"), (3600, "h"), (60, "min"), (1, "s")):
+        if seconds >= size:
+            parts.append(f"{seconds // size} {unit}")
+            seconds %= size
+    return " ".join(parts[:2]) or "0 s"
+
+
+def format_setting(key: str, value) -> str:
+    kind = SETTINGS[key].kind
+    if kind == "b":
+        return "oui" if value else "non"
+    if kind == "s":
+        return human_time(value)
+    if kind == "min":
+        return human_time(value * 60)
+    if kind == "j":
+        return f"{value} j"
+    return str(value)
+
+
+def parse_setting(key: str, text: str):
+    """Convertit '10', '30s', '5m', '2h', '7j' ou 'oui' en valeur. Lève ValueError avec une explication."""
+    s = SETTINGS[key]
+    text = re.sub(r"\s+", "", text or "").lower()
+    if s.kind == "b":
+        if text in ("oui", "on", "yes", "true", "1"):
+            return True
+        if text in ("non", "off", "no", "false", "0"):
+            return False
+        raise ValueError("réponds par `oui` ou `non`")
+    if s.kind == "n":
+        if not re.fullmatch(r"\d{1,9}", text):
+            raise ValueError("un nombre entier est attendu")
+        value = int(text)
+    else:
+        size = {"s": 1, "min": 60, "j": DAY}[s.kind]
+        m = re.fullmatch(r"(\d{1,9})(s|sec|m|min|h|j|d)?", text)
+        if not m:
+            raise ValueError("une durée est attendue : `30s`, `5m`, `2h` ou `7j`")
+        if m.group(2):
+            seconds = int(m.group(1)) * TIME_UNITS[m.group(2)]
+            if seconds % size:
+                raise ValueError("la durée doit être un nombre entier de " + ("minutes" if s.kind == "min" else "jours"))
+            value = seconds // size
+        elif s.kind == "j" or m.group(1) == "0":
+            value = int(m.group(1))
+        else:
+            raise ValueError("précise l'unité : `30s`, `5m`, `2h` ou `7j`")
+    if not s.lo <= value <= s.hi:
+        raise ValueError(f"la valeur doit être entre {format_setting(key, s.lo)} et {format_setting(key, s.hi)}")
+    return value
+
+
+def setting_conflict(get):
+    """Réglages incompatibles entre eux. get(clé) donne la valeur effective."""
+    if get("spam.avertir") >= get("spam.limite"):
+        return "`spam.avertir` doit être plus petit que `spam.limite`"
+    if get("spam.avertir") >= get("spam.repetes"):
+        return "`spam.avertir` doit être plus petit que `spam.repetes`"
+    if get("xp.min") > get("xp.max"):
+        return "`xp.min` ne peut pas dépasser `xp.max`"
+    return None
+
+
+def settings_embed(group: str = None):
+    embed = discord.Embed(title="⚙️ Réglages", color=discord.Color.blurple())
+    for name, title in SETTING_GROUPS.items():
+        if group and name != group:
+            continue
+        lines = []
+        for key, s in SETTINGS.items():
+            if key.split(".")[0] != name:
+                continue
+            value = format_setting(key, setting_get(key))
+            mark = " ✏️" if key in settings_overrides else ""
+            lines.append(f"`{key}` : **{value}**{mark} — {s.label}" if group else f"`{key.split('.', 1)[1]}` **{value}**{mark}")
+        embed.add_field(name=f"{title} ({name})", value=("\n" if group else " · ").join(lines), inline=False)
+    if group:
+        embed.set_footer(text=f"{COMMAND_PREFIX}config {group}.réglage valeur — ou reset pour revenir à l'origine")
+    else:
+        embed.description = (f"Détail : `{COMMAND_PREFIX}config spam`\nChanger : `{COMMAND_PREFIX}config spam.mute 10m`\n"
+                             f"Revenir à l'origine : `{COMMAND_PREFIX}config spam.mute reset`\n✏️ = modifié")
+    return embed
+
+
+def change_setting(key: str, text: str):
+    """Modifie un réglage général. Retourne (ancienne, nouvelle) valeur, lève ValueError avec une explication."""
+    old = setting_get(key)
+    new = DEFAULT_SETTINGS[key] if (text or "").strip().lower() == "reset" else parse_setting(key, text)
+    problem = setting_conflict(lambda k: new if k == key else setting_get(k))
+    if problem:
+        raise ValueError(problem)
+    if new == DEFAULT_SETTINGS[key]:
+        settings_overrides.pop(key, None)
+    else:
+        settings_overrides[key] = new
+    apply_settings()
+    return old, new
+
+
+@bot.command()
+async def config(ctx, key: str = None, *, value: str = None):
+    if ctx.author.id != OWNER_ID:
+        return await ctx.send("❌ Commande réservée au propriétaire.")
+    if key is None:
+        if ctx.guild and ctx.guild.id == MAIN_SERVER_ID:
+            await open_panel(ctx, page="general")
+            return
+        return await ctx.send(embed=settings_embed())
+    key = key.lower()
+    if key == "liste":
+        return await ctx.send(embed=settings_embed())
+    if key in SETTING_GROUPS and value is None:
+        return await ctx.send(embed=settings_embed(key))
+    if key not in SETTINGS:
+        close = difflib.get_close_matches(key, list(SETTINGS) + list(SETTING_GROUPS), n=1, cutoff=0.5)
+        hint = f" Tu voulais dire `{close[0]}` ?" if close else ""
+        return await reply_error(ctx, f"❌ Réglage inconnu.{hint}\nListe : `{COMMAND_PREFIX}config liste`")
+    if value is None:
+        return await ctx.send(embed=settings_embed(key.split(".")[0]))
+    try:
+        old, new = change_setting(key, value)
+    except ValueError as e:
+        return await reply_error(ctx, f"❌ `{key}` : {e}.")
+    saved = await store.sync("state")
+    await ctx.send(
+        f"✅ `{key}` ({SETTINGS[key].label}) : **{format_setting(key, old)}** → **{format_setting(key, new)}**"
+        + ("" if saved else "\n⚠️ Pas encore enregistré (base indisponible), nouvel essai automatique."))
+
+# ==========================================
+# COMMANDE PERMS
+# ==========================================
+
+def change_rules(user_id, action: str, value: str) -> str:
+    """Applique une modification. Retourne le texte de confirmation, lève ValueError avec une explication."""
+    uid = str(user_id)
+    rules = copy.deepcopy(member_rules.get(uid, {}))
+    words = [w for w in re.split(r"[\s,]+", value or "") if w]
+    command_names = {c.name.lower(): c.name for c in bot.commands}
+
+    if action == "reset":
+        member_rules.pop(uid, None)
+        return "toutes les règles personnelles ont été retirées"
+
+    if action == "limite":
+        if len(words) < 2 or words[0].lower() not in SETTINGS:
+            raise ValueError("utilise `limite <réglage> <valeur>`, par exemple `limite spam.limite 10`")
+        key = words[0].lower()
+        if not SETTINGS[key].personal:
+            raise ValueError(f"`{key}` est un réglage général : utilise `{COMMAND_PREFIX}config`")
+        limits = rules.setdefault("limits", {})
+        if words[1].lower() == "reset":
+            limits.pop(key, None)
+            done = f"`{key}` revient à la valeur générale"
+        else:
+            limits[key] = parse_setting(key, "".join(words[1:]))
+            done = f"`{key}` = {format_setting(key, limits[key])}"
+        problem = setting_conflict(lambda k: limits.get(k, setting_get(k)))
+        if problem:
+            raise ValueError(problem)
+    elif action in ("exempter", "surveiller", "autoriser", "interdire", "normal"):
+        if not words:
+            raise ValueError("il manque le nom de la protection ou de la commande")
+        for word in words:
+            low = word.lower()
+            lists = {n: rules.setdefault(n, []) for n in ("exempt", "strict", "allow", "deny")}
+
+            def put(target, names, *others):
+                for item in names:
+                    for other in others:
+                        if item in lists[other]:
+                            lists[other].remove(item)
+                    if target and item not in lists[target]:
+                        lists[target].append(item)
+
+            if action in ("exempter", "surveiller"):
+                if low != "tout" and low not in PROTECTIONS:
+                    raise ValueError(f"protection inconnue : `{low[:30]}`. Choix : {', '.join(PROTECTIONS)}, tout")
+                names = list(PROTECTIONS) if low == "tout" else [low]
+                if action == "surveiller":
+                    names = [n for n in names if n in RULE_NAMES.values()]
+                    if not names:
+                        raise ValueError("`surveiller` concerne seulement spam, liens, invitations et pings (le staff en est dispensé) ; "
+                                         "les autres protections surveillent déjà tout le monde")
+                    put("strict", names, "exempt")
+                else:
+                    put("exempt", names, "strict")
+            elif action == "normal" and low == "tout":
+                for n in lists:
+                    rules[n] = []
+            elif action == "normal" and low in PROTECTIONS:
+                put(None, [low], "exempt", "strict")
+            else:
+                name = command_names.get(low)
+                if not name:
+                    raise ValueError(f"commande inconnue : `{low[:30]}`")
+                if name in OWNER_COMMANDS:
+                    raise ValueError(f"`{name}` reste réservée au propriétaire")
+                if action == "autoriser":
+                    if name not in STAFF_COMMANDS:
+                        raise ValueError(f"`{name}` est déjà ouverte à tous")
+                    put("allow", [name], "deny")
+                elif action == "interdire":
+                    put("deny", [name], "allow")
+                else:
+                    put(None, [name], "allow", "deny")
+        done = f"{action} : {', '.join(words)}"
+    else:
+        raise ValueError("action inconnue. Choix : exempter, surveiller, autoriser, interdire, normal, limite, reset")
+
+    rules = {k: v for k, v in rules.items() if v}
+    if rules:
+        member_rules[uid] = rules
+    else:
+        member_rules.pop(uid, None)
+    return done
+
+
+def perms_embed(guild, user):
+    rules, member = rules_of(user.id), guild.get_member(user.id)
+    embed = discord.Embed(title=f"🎛️ Règles de {user.display_name}", color=discord.Color.blurple())
+    if user.id in safe_users:
+        embed.description = f"🛡️ **En liste blanche** (`{COMMAND_PREFIX}safe`) : ignoré(e) par toutes les protections."
+
+    def lines(name, empty):
+        return ", ".join(f"`{x}`" for x in rules.get(name, [])) or empty
+    embed.add_field(name="✅ Dispensé(e) de", value=lines("exempt", "rien"), inline=False)
+    embed.add_field(name="👁️ Surveillé(e) même si staff", value=lines("strict", "rien"), inline=False)
+    embed.add_field(name="➕ Commandes autorisées en plus", value=lines("allow", "aucune"), inline=False)
+    embed.add_field(name="🚫 Commandes interdites", value=lines("deny", "aucune")[:1000], inline=False)
+    limits = [f"`{k}` : **{format_setting(k, v)}** (général : {format_setting(k, setting_get(k))})"
+              for k, v in rules.get("limits", {}).items() if k in SETTINGS]
+    embed.add_field(name="⏱️ Limites personnelles", value="\n".join(limits)[:1000] or "aucune", inline=False)
+    channels = [f"<#{cid}>" for cid in rules.get("channels", {})]
+    embed.add_field(name="📺 Accès réglés dans ces salons", value=" ".join(channels)[:1000] or "aucun", inline=False)
+    if member:
+        p = member.guild_permissions
+        has = [label for perm, label in IMPORTANT_PERMISSIONS.items() if getattr(p, perm, False)]
+        embed.add_field(name="🔎 Permissions Discord (données par ses rôles)", value=", ".join(has) or "aucune particulière", inline=False)
+    embed.set_footer(text=f"{COMMAND_PREFIX}perms @user exempter/surveiller/autoriser/interdire/normal/limite/reset")
+    return embed
+
+
+def clean_rules(user_id):
+    uid = str(user_id)
+    rules = {k: v for k, v in member_rules.get(uid, {}).items() if v}
+    if rules:
+        member_rules[uid] = rules
+    else:
+        member_rules.pop(uid, None)
+
+
+async def clear_channel_rules(guild, user):
+    """Retire de Discord les accès aux salons réglés avec PermsConfig (sauf pendant une quarantaine)."""
+    if in_quarantine(user.id):
+        return
+    for cid in list(rules_of(user.id).get("channels", {})):
+        channel = guild.get_channel(int(cid))
+        if channel:
+            try:
+                await channel.set_permissions(user, overwrite=None, reason="Règles personnelles réinitialisées")
+            except Exception:
+                pass
+
+
+async def reapply_channel_rules(guild, member):
+    """Remet les accès réglés avec PermsConfig (une quarantaine les efface)."""
+    for cid, (allow, deny) in list(rules_of(member.id).get("channels", {}).items()):
+        channel = guild.get_channel(int(cid))
+        if channel:
+            overwrite = discord.PermissionOverwrite.from_pair(discord.Permissions(allow), discord.Permissions(deny))
+            try:
+                await channel.set_permissions(member, overwrite=overwrite, reason="Règles personnelles")
+            except Exception:
+                pass
+
+# ==========================================
+# PANNEAU GRAPHIQUE (PermsConfig)
+# ==========================================
+# Discord limite un panneau à 5 lignes et 25 choix par menu : tout est donc réparti en pages.
+
+PANEL_PAGES = {
+    "home":        ("🏠", "Résumé", "Vue d'ensemble, liste blanche, réinitialisation"),
+    "protections": ("🛡️", "Protections", "Ce que l'anti-raid et l'automod ignorent"),
+    "limits":      ("⏱️", "Limites et durées", "Ses propres limites et durées"),
+    "commands":    ("⌨️", "Commandes du bot", "Commandes autorisées ou interdites"),
+    "roles":       ("🎭", "Rôles Discord", "Ajouter ou retirer des rôles"),
+    "channels":    ("📺", "Accès aux salons", "Voir, écrire, parler... salon par salon"),
+    "start":       ("👤", "Choisir un membre", "Ouvrir le panneau de quelqu'un d'autre"),
+    "general":     ("⚙️", "Réglages généraux", "Limites et durées pour tout le monde"),
+}
+USER_PAGES = ("home", "protections", "limits", "commands", "roles", "channels")
+PROTECTION_BUTTONS = {
+    "everyone": "@everyone", "spam": "Spam", "liens": "Liens", "invitations": "Invitations", "pings": "Pings",
+    "suppressions": "Suppressions", "sanctions": "Bans et kicks", "webhooks": "Webhooks", "bots": "Bots", "purge": "Purge",
+}
+PROTECTION_STATES = {
+    "normal": ("⚪", "surveillé normalement", discord.ButtonStyle.secondary),
+    "exempt": ("✅", "dispensé", discord.ButtonStyle.success),
+    "strict": ("👁️", "surveillé même si staff", discord.ButtonStyle.primary),
+}
+CHANNEL_PERMS = {
+    "view_channel": "Voir", "send_messages": "Écrire", "attach_files": "Fichiers", "embed_links": "Aperçus de liens",
+    "add_reactions": "Réactions", "read_message_history": "Historique", "mention_everyone": "@everyone",
+    "manage_messages": "Gérer messages", "connect": "Se connecter", "speak": "Parler",
+}
+CHANNEL_STATES = {
+    None: ("⚪", discord.ButtonStyle.secondary),
+    True: ("✅", discord.ButtonStyle.success),
+    False: ("⛔", discord.ButtonStyle.danger),
+}
+IMPORTANT_PERMISSIONS = {
+    "administrator": "Administrateur", "manage_guild": "Gérer le serveur", "manage_roles": "Gérer les rôles",
+    "manage_channels": "Gérer les salons", "manage_webhooks": "Gérer les webhooks", "ban_members": "Bannir",
+    "kick_members": "Expulser", "moderate_members": "Exclure temporairement", "manage_messages": "Gérer les messages",
+    "manage_nicknames": "Gérer les pseudos", "mention_everyone": "Mentionner @everyone", "view_audit_log": "Voir les logs",
+}
+CHOICES = {
+    "n": (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200, 250, 300, 500, 750, 1000,
+          2000, 5000, 10000, 50000, 100000),
+    "s": (1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 7200, 10800,
+          21600, 43200, DAY, 2 * DAY, 3 * DAY, 7 * DAY, 14 * DAY, 28 * DAY, 60 * DAY, 90 * DAY, 180 * DAY, 365 * DAY),
+    "min": (1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720, 1440),
+    "j": (0, 1, 2, 3, 5, 7, 10, 14, 21, 30, 45, 60, 90, 120, 180, 270, 365, 730),
+}
+PANEL_FOOTER = "Réservé au propriétaire · le panneau se ferme après 15 min sans clic"
+
+
+def setting_text(key: str, value) -> str:
+    """Valeur sous la forme acceptée par parse_setting."""
+    kind = SETTINGS[key].kind
+    if kind == "b":
+        return "oui" if value else "non"
+    return f"{value}" + {"n": "", "s": "s", "min": "m", "j": "j"}[kind]
+
+
+def value_choices(key: str, current, reference) -> list:
+    """25 valeurs au plus à proposer dans le menu : les plus proches de la valeur actuelle."""
+    s = SETTINGS[key]
+    if s.kind == "b":
+        return [True, False]
+    must = {current, reference}
+    others = sorted({v for v in CHOICES[s.kind] if s.lo <= v <= s.hi} - must,
+                    key=lambda v: abs(math.log((v + 1) / (current + 1))))
+    return sorted(must | set(others[:25 - len(must)]))
+
+
+def member_commands() -> list:
+    """Commandes ouvertes à tous les membres."""
+    return sorted((c.name for c in bot.commands if c.name not in OWNER_COMMANDS and c.name not in STAFF_COMMANDS), key=str.lower)
+
+
+class ValueModal(discord.ui.Modal):
+    def __init__(self, panel, key: str, general: bool):
+        super().__init__(title="Autre valeur", timeout=300)
+        s = SETTINGS[key]
+        example = {"n": "10", "s": "30s, 5m, 2h, 7j", "min": "15m, 1h", "j": "7", "b": "oui ou non"}[s.kind]
+        self.panel, self.key, self.general = panel, key, general
+        self.field = discord.ui.TextInput(
+            label=s.label[:45], max_length=20,
+            placeholder=f"Ex : {example} (de {format_setting(key, s.lo)} à {format_setting(key, s.hi)})"[:100])
+        self.add_item(self.field)
+
+    async def on_submit(self, interaction):
+        await self.panel.set_value(interaction, self.key, self.field.value, self.general)
+
+
+class PermsPanel(discord.ui.View):
+    """Panneau graphique : règles d'un membre (user), ou réglages généraux."""
+
+    def __init__(self, guild, user=None, page: str = None):
+        super().__init__(timeout=900)
+        self.guild, self.user = guild, user
+        self.page = page or ("home" if user else "start")
+        self.member = None
+        self.group = self.key = None        # page limites / réglages généraux
+        self.channel_id = self.overwrite = None
+        self.command_page = 0
+        self.pending = None                 # (texte, action) en attente de confirmation
+        self.notice = None
+        self.message = None
+        self.lock = asyncio.Lock()
+        self.redraw()
+
+    # ---------- outils
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != OWNER_ID:
+            await interaction.response.send_message("❌ Réservé au propriétaire.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+    def add_button(self, name, label, callback, style=discord.ButtonStyle.secondary, row=None, disabled=False):
+        button = discord.ui.Button(label=label[:80], style=style, row=row, disabled=disabled, custom_id=f"pp:{self.page}:{name}"[:100])
+        button.callback = callback
+        self.add_item(button)
+
+    def add_menu(self, select, callback):
+        async def run(interaction):
+            await callback(interaction, list(select.values))
+        select.callback = run
+        self.add_item(select)
+
+    def add_select(self, name, placeholder, options, callback, row, multi=False):
+        if not options:
+            return
+        self.add_menu(discord.ui.Select(
+            placeholder=placeholder[:150], options=options[:25], row=row, custom_id=f"pp:{self.page}:{name}"[:100],
+            min_values=0 if multi else 1, max_values=len(options[:25]) if multi else 1), callback)
+
+    def redraw(self, member=None):
+        self.member = member or (self.guild.get_member(self.user.id) if self.user else None)
+        self.clear_items()
+        if self.pending:
+            self.add_button("yes", "✅ Confirmer", self.on_confirm, discord.ButtonStyle.danger, 0)
+            self.add_button("no", "Annuler", self.on_cancel, discord.ButtonStyle.secondary, 0)
+            return
+        pages = (USER_PAGES if self.user else ()) + ("start", "general")
+        options = [discord.SelectOption(label=PANEL_PAGES[p][1], description=PANEL_PAGES[p][2][:100], emoji=PANEL_PAGES[p][0],
+                                        value=p, default=p == self.page) for p in pages]
+        options.append(discord.SelectOption(label="Fermer le panneau", emoji="✖️", value="close"))
+        self.add_select("nav", "Changer de page...", options, self.on_nav, 0)
+        getattr(self, f"build_{self.page}")()
+
+    def embed(self):
+        if self.pending:
+            embed = discord.Embed(title="❓ Confirmer", description=self.pending[0], color=discord.Color.red())
+        else:
+            embed = getattr(self, f"embed_{self.page}")()
+        if self.notice:
+            embed.description = f"{self.notice}\n\n{embed.description or ''}"[:4000]
+            self.notice = None
+        if self.user and (self.pending or self.page in USER_PAGES):
+            embed.set_author(name=str(self.user.display_name)[:250], icon_url=self.user.display_avatar.url)
+        embed.set_footer(text=PANEL_FOOTER)
+        return embed
+
+    def page_embed(self, description):
+        icon, title, _ = PANEL_PAGES[self.page]
+        return discord.Embed(title=f"{icon} {title}", description=description, color=discord.Color.blurple())
+
+    async def show(self, interaction):
+        self.redraw()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    async def show_deferred(self, interaction, member=None):
+        self.redraw(member)
+        await interaction.edit_original_response(embed=self.embed(), view=self)
+
+    async def log(self, text):
+        who = f"{self.user} (`{self.user.id}`)" if self.user and self.page != "general" else "réglages généraux"
+        try:
+            await send_log(f"🎛️ **PermsConfig** — {who} : {text}"[:1900])
+        except discord.HTTPException:
+            pass
+
+    async def save(self, interaction, collection, text):
+        """Enregistre après l'affichage, pour répondre à Discord dans les 3 secondes."""
+        if not await store.sync(collection):
+            try:
+                await interaction.followup.send(
+                    "⚠️ Pas encore enregistré (base indisponible), nouvel essai automatique.", ephemeral=True)
+            except discord.HTTPException:
+                pass
+        await self.log(text)
+
+    async def apply(self, interaction, action, value):
+        try:
+            done = change_rules(self.user.id, action, value)
+        except ValueError as e:
+            self.notice = f"❌ {e}."
+            return await self.show(interaction)
+        self.notice = f"✅ {done}"
+        await self.show(interaction)
+        await self.save(interaction, "member_rules", done)
+
+    def ask(self, text, action):
+        self.pending = (text, action)
+
+    async def on_confirm(self, interaction):
+        if not self.pending:
+            return await self.show(interaction)
+        action, self.pending = self.pending[1], None
+        await action(interaction)
+
+    async def on_cancel(self, interaction):
+        self.pending = None
+        self.notice = "Annulé, rien n'a changé."
+        await self.show(interaction)
+
+    async def on_nav(self, interaction, values):
+        page = values[0] if values else self.page
+        if page == "close":
+            self.stop()
+            return await interaction.response.edit_message(content="✖️ Panneau fermé.", embed=None, view=None)
+        self.page = page
+        self.group = self.key = self.channel_id = self.overwrite = None
+        self.command_page = 0
+        await self.show(interaction)
+
+    def blocked(self):
+        """Raison pour laquelle on ne peut pas toucher aux rôles et salons de ce membre, ou None."""
+        if self.member is None:
+            return "❌ Cette personne n'est pas sur le serveur : ses rôles et ses accès ne peuvent pas être modifiés."
+        if in_quarantine(self.user.id):
+            return f"🔒 Cette personne est en quarantaine. Libère-la d'abord avec `{COMMAND_PREFIX}safe` ou le bouton de restauration."
+        return None
+
+    # ---------- choisir un membre
+
+    def add_user_menu(self, row):
+        self.add_menu(discord.ui.UserSelect(placeholder="👤 Choisir un membre...", row=row, custom_id=f"pp:{self.page}:user"), self.on_pick)
+
+    def build_start(self):
+        self.add_user_menu(1)
+        options = []
+        for uid in list(member_rules)[:25]:
+            member = self.guild.get_member(int(uid))
+            options.append(discord.SelectOption(label=(member.display_name if member else f"Parti ({uid})")[:100], value=uid,
+                                                description=f"{sum(len(v) for v in member_rules[uid].values())} règle(s)"))
+        self.add_select("known", "📋 Membres qui ont déjà des règles...", options, self.on_pick, 2)
+
+    def embed_start(self):
+        return self.page_embed(
+            "Choisis un membre pour gérer **ses** protections, limites, commandes, rôles et salons.\n\n"
+            "Pour changer les limites et durées de **tout le monde**, choisis la page **Réglages généraux** dans le premier menu.")
+
+    async def on_pick(self, interaction, values):
+        user = values[0]
+        if isinstance(user, str):
+            uid = int(user)
+            user = self.guild.get_member(uid) or bot.get_user(uid)
+            if user is None:
+                try:
+                    user = await bot.fetch_user(uid)
+                except discord.HTTPException:
+                    self.notice = "❌ Ce compte est introuvable."
+                    return await self.show(interaction)
+        else:
+            user = self.guild.get_member(user.id) or user
+        if user.id in (OWNER_ID, bot.user.id):
+            self.notice = "ℹ️ Le propriétaire et le bot ont déjà tous les droits."
+            return await self.show(interaction)
+        self.user, self.page = user, "home"
+        self.group = self.key = self.channel_id = self.overwrite = None
+        await self.show(interaction)
+
+    # ---------- résumé
+
+    def build_home(self):
+        trusted = self.user.id in safe_users
+        self.add_button("safe", "🛡️ Retirer de la liste blanche" if trusted else "🛡️ Mettre en liste blanche", self.on_safe,
+                        discord.ButtonStyle.secondary if trusted else discord.ButtonStyle.success, 1)
+        self.add_button("reset", "♻️ Tout réinitialiser", self.on_reset, discord.ButtonStyle.danger, 1,
+                        disabled=str(self.user.id) not in member_rules)
+        self.add_user_menu(2)
+
+    def embed_home(self):
+        return perms_embed(self.guild, self.user)
+
+    async def on_safe(self, interaction):
+        if self.user.id in safe_users:
+            return await self.run_safe(interaction, False)
+        if self.blocked():
+            self.notice = self.blocked()
+            return await self.show(interaction)
+        self.ask(f"Mettre {self.user.mention} en **liste blanche** ?\n\nL'anti-raid et l'automod l'ignoreront **complètement**, "
+                 f"même s'il supprime tous les salons. Pour un seul droit, utilise plutôt la page **Protections**.",
+                 lambda i: self.run_safe(i, True))
+        await self.show(interaction)
+
+    async def run_safe(self, interaction, value):
+        (safe_users.add if value else safe_users.discard)(self.user.id)
+        done = "mis(e) en liste blanche" if value else "retiré(e) de la liste blanche"
+        self.notice = f"✅ {done}"
+        await self.show(interaction)
+        await self.save(interaction, "safe_users", done)
+
+    async def on_reset(self, interaction):
+        self.ask(f"Effacer **toutes** les règles de {self.user.mention} (protections, limites, commandes, accès aux salons) ?\n\n"
+                 f"Ses rôles et la liste blanche ne changent pas.", self.run_reset)
+        await self.show(interaction)
+
+    async def run_reset(self, interaction):
+        await interaction.response.defer()
+        async with self.lock:
+            await clear_channel_rules(self.guild, self.member or self.user)
+            done = change_rules(self.user.id, "reset", "")
+        self.notice = f"✅ {done}"
+        await self.show_deferred(interaction)
+        await self.save(interaction, "member_rules", done)
+
+    # ---------- protections
+
+    def protection_state(self, name):
+        rules = rules_of(self.user.id)
+        return "exempt" if name in rules.get("exempt", ()) else "strict" if name in rules.get("strict", ()) else "normal"
+
+    def build_protections(self):
+        for i, (name, label) in enumerate(PROTECTION_BUTTONS.items()):
+            icon, _, style = PROTECTION_STATES[self.protection_state(name)]
+            self.add_button(name, f"{icon} {label}", partial(self.on_protection, name), style, 1 + i // 5)
+        self.add_button("all", "✅ Tout dispenser", partial(self.on_protections, "exempter", "tout"), discord.ButtonStyle.success, 3)
+        self.add_button("none", "⚪ Tout remettre à normal", partial(self.on_protections, "normal", " ".join(PROTECTIONS)), row=3)
+
+    def embed_protections(self):
+        lines = []
+        for name, label in PROTECTION_BUTTONS.items():
+            icon, text, _ = PROTECTION_STATES[self.protection_state(name)]
+            lines.append(f"{icon} **{label}** — {PROTECTIONS[name] if icon == '✅' else text}")
+        head = "Clique sur un bouton pour changer : ⚪ normal → ✅ dispensé"
+        head += "\n💬 Spam, liens, invitations et pings ont un 3ᵉ état : 👁️ surveillé même si staff (le staff en est dispensé d'office)."
+        if self.user.id in safe_users:
+            head += "\n\n🛡️ **En liste blanche** : tout est déjà ignoré, ces réglages n'ont pas d'effet."
+        return self.page_embed(head + "\n\n" + "\n".join(lines))
+
+    async def on_protection(self, name, interaction):
+        state = self.protection_state(name)
+        if state == "normal":
+            action = "exempter"
+        elif state == "exempt" and name in RULE_NAMES.values():
+            action = "surveiller"
+        else:
+            action = "normal"
+        await self.apply(interaction, action, name)
+
+    async def on_protections(self, action, value, interaction):
+        await self.apply(interaction, action, value)
+
+    # ---------- limites (membre) et réglages généraux
+
+    def current(self, key):
+        return setting_get(key) if self.page == "general" else rule_value(self.user.id, key)
+
+    def keys(self, group=None):
+        return [k for k, s in SETTINGS.items()
+                if (self.page == "general" or s.personal) and (group is None or k.split(".")[0] == group)]
+
+    def build_settings(self):
+        groups = list(dict.fromkeys(k.split(".")[0] for k in self.keys()))
+        self.add_select("group", "1. Choisis une catégorie...", [
+            discord.SelectOption(label=SETTING_GROUPS[g][SETTING_GROUPS[g].index(" ") + 1:], emoji=SETTING_GROUPS[g].split(" ")[0],
+                                 value=g, default=g == self.group) for g in groups], self.on_group, 1)
+        if not self.group:
+            return
+        self.add_select(f"key:{self.group}", "2. Choisis un réglage...", [
+            discord.SelectOption(label=SETTINGS[k].label[:100], value=k, default=k == self.key,
+                                 description=f"Actuel : {format_setting(k, self.current(k))}"[:100]) for k in self.keys(self.group)],
+            self.on_key, 2)
+        limits = rules_of(self.user.id).get("limits", {}) if self.user and self.page == "limits" else {}
+        if self.key:
+            now = self.current(self.key)
+            reference = DEFAULT_SETTINGS[self.key] if self.page == "general" else setting_get(self.key)
+            word = "origine" if self.page == "general" else "valeur générale"
+            self.add_select(f"value:{self.key}", "3. Choisis une valeur...", [
+                discord.SelectOption(label=format_setting(self.key, v), value=setting_text(self.key, v), default=v == now,
+                                     description=" · ".join(t for t, ok in (("actuel", v == now), (word, v == reference)) if ok) or None)
+                for v in value_choices(self.key, now, reference)], self.on_value, 3)
+            self.add_button("other", "✏️ Autre valeur", self.on_other, discord.ButtonStyle.primary, 4)
+            changed = self.key in (settings_overrides if self.page == "general" else limits)
+            self.add_button("back", "↩️ Valeur d'origine" if self.page == "general" else "↩️ Valeur générale", self.on_back, row=4, disabled=not changed)
+        if limits:
+            self.add_button("clear", "♻️ Effacer toutes ses limites", self.on_clear_limits, discord.ButtonStyle.danger, 4)
+
+    build_limits = build_general = build_settings
+
+    def setting_lines(self, keys):
+        lines = []
+        for k in keys:
+            value = format_setting(k, self.current(k))
+            if self.page == "general":
+                extra = f" ✏️ (origine : {format_setting(k, DEFAULT_SETTINGS[k])})" if k in settings_overrides else ""
+            else:
+                extra = f" ✏️ (général : {format_setting(k, setting_get(k))})" if k in rules_of(self.user.id).get("limits", {}) else ""
+            lines.append(f"{'▶️' if k == self.key else '▫️'} {SETTINGS[k].label} : **{value}**{extra}")
+        return lines
+
+    def embed_limits(self):
+        if not self.group:
+            own = [k for k in rules_of(self.user.id).get("limits", {}) if k in SETTINGS]
+            return self.page_embed("Choisis une catégorie, puis un réglage, puis une valeur.\n\n**Ses limites personnelles :**\n"
+                                   + ("\n".join(self.setting_lines(own))[:3000] or "*aucune, il/elle suit les réglages généraux*"))
+        return self.embed_group()
+
+    def embed_general(self):
+        if not self.group:
+            own = [k for k in SETTINGS if k in settings_overrides]
+            return self.page_embed("Ces réglages s'appliquent à **tout le monde**. Choisis une catégorie, puis un réglage, puis une valeur.\n\n"
+                                   "**Réglages modifiés :**\n" + ("\n".join(self.setting_lines(own))[:3000] or "*aucun, tout est d'origine*"))
+        return self.embed_group()
+
+    def embed_group(self):
+        text = f"### {SETTING_GROUPS[self.group]}\n" + "\n".join(self.setting_lines(self.keys(self.group)))
+        if self.key:
+            s = SETTINGS[self.key]
+            text += f"\n\nPossible : de **{format_setting(self.key, s.lo)}** à **{format_setting(self.key, s.hi)}**" if s.kind != "b" else ""
+        else:
+            text += "\n\nChoisis maintenant un réglage."
+        return self.page_embed(text)
+
+    async def on_group(self, interaction, values):
+        self.group, self.key = values[0], None
+        own = self.keys(self.group)
+        if len(own) == 1:
+            self.key = own[0]
+        await self.show(interaction)
+
+    async def on_key(self, interaction, values):
+        self.key = values[0]
+        await self.show(interaction)
+
+    async def on_value(self, interaction, values):
+        await self.set_value(interaction, self.key, values[0], self.page == "general")
+
+    async def on_other(self, interaction):
+        await interaction.response.send_modal(ValueModal(self, self.key, self.page == "general"))
+
+    async def on_back(self, interaction):
+        await self.set_value(interaction, self.key, "reset", self.page == "general")
+
+    async def set_value(self, interaction, key, text, general):
+        try:
+            if general:
+                old, new = change_setting(key, text)
+                done = f"{SETTINGS[key].label} : {format_setting(key, old)} → {format_setting(key, new)}"
+            else:
+                change_rules(self.user.id, "limite", f"{key} {text}")
+                done = f"{SETTINGS[key].label} : {format_setting(key, rule_value(self.user.id, key))}"
+        except ValueError as e:
+            self.notice = f"❌ {e}."
+            return await self.show(interaction)
+        self.notice = f"✅ {done}"
+        await self.show(interaction)
+        await self.save(interaction, "state" if general else "member_rules", f"{done} (`{key}`)")
+
+    async def on_clear_limits(self, interaction):
+        self.ask(f"Effacer toutes les limites personnelles de {self.user.mention} ?", self.run_clear_limits)
+        await self.show(interaction)
+
+    async def run_clear_limits(self, interaction):
+        member_rules.get(str(self.user.id), {}).pop("limits", None)
+        clean_rules(self.user.id)
+        self.notice = "✅ toutes ses limites ont été effacées"
+        await self.show(interaction)
+        await self.save(interaction, "member_rules", "limites effacées")
+
+    # ---------- commandes
+
+    def command_options(self, names, chosen):
+        return [discord.SelectOption(label=n, value=n, default=n in chosen,
+                                     description=f"{COMMAND_PREFIX}{n} {USAGES.get(n, '')}".strip()[:100]) for n in names]
+
+    def build_commands(self):
+        rules = rules_of(self.user.id)
+        allow, deny = rules.get("allow", []), rules.get("deny", [])
+        self.add_select("allow", "➕ Commandes staff autorisées en plus...", self.command_options(STAFF_COMMANDS, allow),
+                        partial(self.set_commands, "allow", STAFF_COMMANDS), 1, multi=True)
+        self.add_select("denystaff", "🚫 Commandes staff interdites...", self.command_options(STAFF_COMMANDS, deny),
+                        partial(self.set_commands, "deny", STAFF_COMMANDS), 2, multi=True)
+        names = member_commands()
+        pages = max(1, math.ceil(len(names) / 25))
+        self.command_page %= pages
+        part = names[self.command_page * 25:(self.command_page + 1) * 25]
+        self.add_select(f"denymember{self.command_page}", "🚫 Commandes membres interdites...", self.command_options(part, deny),
+                        partial(self.set_commands, "deny", part), 3, multi=True)
+        if pages > 1:
+            self.add_button("next", f"Commandes membres : page {self.command_page + 1}/{pages} ▶", self.on_next_commands, discord.ButtonStyle.primary, 4)
+        self.add_button("normal", "♻️ Remettre les commandes à normal", self.on_reset_commands, discord.ButtonStyle.danger, 4, disabled=not (allow or deny))
+
+    def embed_commands(self):
+        rules = rules_of(self.user.id)
+        embed = self.page_embed(
+            "Dans chaque menu, coche les commandes voulues puis clique à côté pour valider. Décocher annule.\n"
+            "Les commandes du propriétaire ne peuvent être données à personne.")
+        embed.add_field(name="➕ Autorisées en plus", value=", ".join(f"`{c}`" for c in rules.get("allow", [])) or "aucune", inline=False)
+        embed.add_field(name="🚫 Interdites", value=(", ".join(f"`{c}`" for c in rules.get("deny", [])) or "aucune")[:1000], inline=False)
+        return embed
+
+    async def set_commands(self, target, scope, interaction, values):
+        uid = str(self.user.id)
+        rules = copy.deepcopy(member_rules.get(uid, {}))
+        other = "deny" if target == "allow" else "allow"
+        values = [c for c in scope if c in values and c not in OWNER_COMMANDS]
+        rules[target] = [c for c in rules.get(target, []) if c not in scope] + values
+        rules[other] = [c for c in rules.get(other, []) if c not in values]
+        member_rules[uid] = rules
+        clean_rules(uid)
+        done = ("autorisées" if target == "allow" else "interdites") + " : " + (", ".join(rules[target]) or "aucune")
+        self.notice = f"✅ Commandes {done}"[:500]
+        await self.show(interaction)
+        await self.save(interaction, "member_rules", f"commandes {done}")
+
+    async def on_next_commands(self, interaction):
+        self.command_page += 1
+        await self.show(interaction)
+
+    async def on_reset_commands(self, interaction):
+        rules = member_rules.get(str(self.user.id), {})
+        rules.pop("allow", None)
+        rules.pop("deny", None)
+        clean_rules(self.user.id)
+        self.notice = "✅ commandes remises à normal"
+        await self.show(interaction)
+        await self.save(interaction, "member_rules", "commandes remises à normal")
+
+    # ---------- rôles Discord
+
+    def can_give(self, role):
+        return (role is not None and not role.managed and role != self.guild.default_role
+                and role.id not in (MUTED_ROLE_ID, RAIDER_ROLE_ID) and role < self.guild.me.top_role)
+
+    def build_roles(self):
+        if self.blocked():
+            return
+        own = [r for r in reversed(self.member.roles) if self.can_give(r)][:25]
+        self.add_select("remove", "➖ Retirer des rôles...", [
+            discord.SelectOption(label=r.name[:100], value=str(r.id)) for r in own], self.on_remove_roles, 1, multi=True)
+        self.add_menu(discord.ui.RoleSelect(placeholder="➕ Ajouter des rôles...", min_values=1, max_values=10, row=2,
+                                            custom_id=f"pp:{self.page}:add"), self.on_add_roles)
+
+    def embed_roles(self):
+        if self.blocked():
+            return self.page_embed(self.blocked())
+        roles = [r.mention for r in reversed(self.member.roles) if r != self.guild.default_role]
+        perms_list = [label for p, label in IMPORTANT_PERMISSIONS.items() if getattr(self.member.guild_permissions, p, False)]
+        embed = self.page_embed(
+            "Les permissions Discord viennent des rôles. Muted et Raider se gèrent avec `mute` et `quarantine`, "
+            "et je ne peux pas toucher aux rôles au-dessus du mien.")
+        embed.add_field(name="Ses rôles", value=" ".join(roles)[:1000] or "aucun", inline=False)
+        embed.add_field(name="Permissions importantes que ça lui donne", value=", ".join(perms_list) or "aucune", inline=False)
+        return embed
+
+    async def on_add_roles(self, interaction, values):
+        if self.blocked():
+            return await self.show(interaction)
+        picked = [self.guild.get_role(r.id) for r in values]
+        add = [r for r in picked if self.can_give(r) and r not in self.member.roles]
+        refused = [r.name for r in picked if r and not self.can_give(r)]
+        note = f"\n⚠️ Impossible à donner : {', '.join(refused)}"[:500] if refused else ""
+        if not add:
+            self.notice = "ℹ️ Rien à ajouter." + note
+            return await self.show(interaction)
+        danger = sorted({label for r in add for p, label in IMPORTANT_PERMISSIONS.items()
+                         if p in DANGEROUS_PERMISSIONS and getattr(r.permissions, p, False)})
+        if danger:
+            self.ask(f"Donner **{', '.join(r.name for r in add)}** à {self.user.mention} ?\n\n"
+                     f"⚠️ Ça lui donne : **{', '.join(danger)}**.", lambda i: self.run_roles(i, add, [], note))
+            return await self.show(interaction)
+        await self.run_roles(interaction, add, [], note)
+
+    async def on_remove_roles(self, interaction, values):
+        roles = [self.guild.get_role(int(v)) for v in values]
+        await self.run_roles(interaction, [], [r for r in roles if self.can_give(r)], "")
+
+    async def run_roles(self, interaction, add, remove, note):
+        await interaction.response.defer()
+        async with self.lock:
+            fresh = None
+            if self.blocked() or not (add or remove):
+                self.notice = self.blocked() or "ℹ️ Rien à changer."
+                return await self.show_deferred(interaction)
+            names = ", ".join([f"+{r.name}" for r in add] + [f"-{r.name}" for r in remove])
+            try:
+                reason = f"PermsConfig par {interaction.user}"
+                if add:
+                    await self.member.add_roles(*add, reason=reason)
+                if remove:
+                    await self.member.remove_roles(*remove, reason=reason)
+                self.notice, done = f"✅ Rôles : {names}{note}"[:1000], True
+            except discord.HTTPException:
+                self.notice, done = "❌ Discord refuse : vérifie que mon rôle est assez haut et que j'ai **Gérer les rôles**.", False
+            try:
+                fresh = await self.guild.fetch_member(self.user.id)     # rôles à jour sans attendre le cache
+            except discord.HTTPException:
+                pass
+            await self.show_deferred(interaction, fresh)
+        if done:
+            await self.log(f"rôles {names}")
+
+    # ---------- accès aux salons
+
+    def channel(self):
+        return self.guild.get_channel(self.channel_id) if self.channel_id else None
+
+    def build_channels(self):
+        if self.blocked():
+            return
+        types = discord.ChannelType
+        self.add_menu(discord.ui.ChannelSelect(
+            placeholder="Choisis un salon ou une catégorie...", row=1, custom_id=f"pp:{self.page}:channel",
+            channel_types=[types.text, types.news, types.voice, types.stage_voice, types.forum, types.category]), self.on_channel)
+        if not self.channel() or self.overwrite is None:
+            return
+        for i, (perm, label) in enumerate(CHANNEL_PERMS.items()):
+            icon, style = CHANNEL_STATES[getattr(self.overwrite, perm)]
+            self.add_button(f"{self.channel_id}:{perm}", f"{icon} {label}", partial(self.on_channel_perm, perm), style, 2 + i // 5)
+        self.add_button(f"{self.channel_id}:clear", "♻️ Enlever ses réglages ici", self.on_channel_clear, discord.ButtonStyle.danger, 4,
+                        disabled=self.overwrite.is_empty())
+
+    def embed_channels(self):
+        if self.blocked():
+            return self.page_embed(self.blocked())
+        text = "⚪ suit ses rôles · ✅ autorisé · ⛔ refusé\nClique sur un bouton pour changer."
+        channel = self.channel()
+        if channel:
+            p = channel.permissions_for(self.member)
+            text += (f"\n\n**Salon : {channel.mention}**\nEn ce moment : voir {'✅' if p.view_channel else '⛔'} · "
+                     f"écrire {'✅' if p.send_messages else '⛔'} · se connecter {'✅' if p.connect else '⛔'}")
+            if self.member.guild_permissions.administrator:
+                text += "\n⚠️ Cette personne est **Administrateur** : un refus n'a aucun effet sur elle."
+        others = [c.mention for c in self.guild.channels if not c.overwrites_for(self.member).is_empty()]
+        embed = self.page_embed(text)
+        embed.add_field(name="Salons avec un réglage pour cette personne", value=" ".join(others[:25])[:1000] or "aucun", inline=False)
+        return embed
+
+    async def on_channel(self, interaction, values):
+        channel = self.guild.get_channel(values[0].id)
+        if channel is None or self.blocked():
+            self.notice = None if self.blocked() else "❌ Salon introuvable."
+            return await self.show(interaction)
+        self.channel_id = channel.id
+        self.overwrite = channel.overwrites_for(self.member)
+        await self.show(interaction)
+
+    async def on_channel_perm(self, perm, interaction):
+        await interaction.response.defer()
+        async with self.lock:
+            if self.overwrite is None:
+                return await self.show_deferred(interaction)
+            new = discord.PermissionOverwrite.from_pair(*self.overwrite.pair())
+            setattr(new, perm, {None: True, True: False, False: None}[getattr(new, perm)])
+            await self.run_channel(interaction, new, CHANNEL_PERMS[perm])
+
+    async def on_channel_clear(self, interaction):
+        await interaction.response.defer()
+        async with self.lock:
+            await self.run_channel(interaction, discord.PermissionOverwrite(), "réglages enlevés")
+
+    async def run_channel(self, interaction, new, label):
+        channel = self.channel()
+        if channel is None or self.blocked():
+            self.notice = self.blocked() or "❌ Salon introuvable."
+            return await self.show_deferred(interaction)
+        try:
+            await channel.set_permissions(self.member, overwrite=None if new.is_empty() else new,
+                                          reason=f"PermsConfig par {interaction.user}")
+        except discord.HTTPException:
+            self.notice = ("❌ Discord refuse : il me manque **Gérer les permissions** dans ce salon, "
+                           "ou je n'ai pas moi-même cette permission.")
+            return await self.show_deferred(interaction)
+        self.overwrite = new
+        rules = member_rules.setdefault(str(self.user.id), {})
+        saved = rules.setdefault("channels", {})
+        if new.is_empty():
+            saved.pop(str(channel.id), None)
+        else:
+            allow, deny = new.pair()
+            saved[str(channel.id)] = [allow.value, deny.value]
+        clean_rules(self.user.id)
+        self.notice = f"✅ {channel.mention} — {label}"
+        await self.show_deferred(interaction)
+        await self.save(interaction, "member_rules", f"salon {channel.name} — {label}")
+
+
+async def open_panel(ctx, user=None, page=None):
+    panel = PermsPanel(ctx.guild, user, page)
+    panel.message = await ctx.send(embed=panel.embed(), view=panel)
+    return panel
+
+
+@bot.command(aliases=["permsconfig", "Permsconfig", "permsConfig"])
+async def PermsConfig(ctx, user: discord.User = None):
+    if ctx.author.id != OWNER_ID:
+        return await ctx.send("❌ Commande réservée au propriétaire.")
+    if not ctx.guild or ctx.guild.id != MAIN_SERVER_ID:
+        return await ctx.send("❌ Commande disponible seulement sur le serveur principal.")
+    if user and user.id in (OWNER_ID, bot.user.id):
+        return await ctx.send("ℹ️ Le propriétaire et le bot ont déjà tous les droits.")
+    await open_panel(ctx, user)
+
+
+@bot.command()
+async def perms(ctx, user: discord.User = None, action: str = None, *, value: str = ""):
+    if ctx.author.id != OWNER_ID:
+        return await ctx.send("❌ Commande réservée au propriétaire.")
+    if not ctx.guild or ctx.guild.id != MAIN_SERVER_ID:
+        return await ctx.send("❌ Commande disponible seulement sur le serveur principal.")
+    if user is None:
+        if not member_rules:
+            return await ctx.send(f"Aucune règle personnelle. Exemple : `{COMMAND_PREFIX}perms @user`")
+        lines = []
+        for uid, r in list(member_rules.items())[:25]:
+            count = sum(len(v) for v in r.values())
+            lines.append(f"<@{uid}> — {count} règle(s)")
+        return await ctx.send(embed=discord.Embed(title="🎛️ Règles personnelles", description="\n".join(lines), color=discord.Color.blurple()))
+    if user.id in (OWNER_ID, bot.user.id):
+        return await ctx.send("ℹ️ Le propriétaire et le bot ont déjà tous les droits.")
+    if action is None:
+        await open_panel(ctx, user)
+        return
+    try:
+        if action.lower() == "reset":
+            await clear_channel_rules(ctx.guild, ctx.guild.get_member(user.id) or user)
+        done = change_rules(user.id, action.lower(), value)
+    except ValueError as e:
+        return await reply_error(ctx, f"❌ {e}.")
+    saved = await store.sync("member_rules")
+    await ctx.send(
+        content=f"✅ {done}" + ("" if saved else "\n⚠️ Pas encore enregistré (base indisponible), nouvel essai automatique."),
+        embed=perms_embed(ctx.guild, user), allowed_mentions=discord.AllowedMentions.none())
 
 # ==========================================
 # RESTAURATION D'UNE COPIE DE SECOURS
@@ -6398,8 +7706,8 @@ def merge_restore(cur: dict, bak: dict, members: dict, banned: set, alive_giveaw
 
     if "state" in final:
         # Messages Discord actuels et suivi des copies : toujours ceux d'aujourd'hui
-        for name in ("table_meta", "scoreboard", "backup", "raid_mode", "automod"):
-            if cur["state"].get(name):
+        for name in ("table_meta", "scoreboard", "backup", "raid_mode", "automod", "settings"):
+            if name in cur["state"]:
                 final["state"][name] = copy.deepcopy(cur["state"][name])
         meta = final["state"].setdefault("purchase_meta", {"processed_ids": {}})
         meta["leaderboard_message_ids"] = copy.deepcopy(cur["state"]["purchase_meta"]["leaderboard_message_ids"])
@@ -6466,6 +7774,9 @@ def merge_restore(cur: dict, bak: dict, members: dict, banned: set, alive_giveaw
 
     if "safe_users" in bak:
         final["safe_users"] = copy.deepcopy(cur["safe_users"] or bak["safe_users"])
+
+    if "member_rules" in bak:
+        final["member_rules"] = copy.deepcopy(cur["member_rules"] or bak["member_rules"])
 
     return final
 
