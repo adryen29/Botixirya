@@ -777,9 +777,137 @@ async def daily_json_backup():
 
 app = Flask('')
 
+LEGAL_UPDATED = "December 4, 2026"
+
+def _page(title: str, body: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · Aavixyria</title>
+<style>
+  body{{font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#1a1a2e;color:#e8e8f0;margin:0;line-height:1.6}}
+  main{{max-width:760px;margin:0 auto;padding:48px 24px}}
+  h1{{color:#fff;margin-top:0}} h2{{color:#fff;margin-top:32px;font-size:1.2em}}
+  a{{color:#8ab4ff}} nav{{margin-bottom:32px}} nav a{{margin-right:16px}}
+  .muted{{color:#9a9ab0;font-size:.9em}}
+</style></head><body><main>
+<nav><a href="/">Home</a><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a></nav>
+{body}
+</main></body></html>"""
+
+
 @app.route('/')
 def home():
-    return "Botixirya Status: OK"
+    return _page("Roblox account linking", """
+<h1>Aavixyria – Roblox account linking</h1>
+<p>Aavixyria is the verification app of the <strong>Aavixyria Discord server</strong>.
+It lets members link their Roblox account to their Discord account so the server can
+confirm who they are on Roblox and give them access.</p>
+<h2>How it works</h2>
+<ol>
+  <li>Join the Aavixyria Discord server and accept the rules.</li>
+  <li>In the verification channel, click <strong>“Lier mon compte Roblox 🎮”</strong> (Link my Roblox account).</li>
+  <li>You are sent to the official Roblox login page. Sign in and click <strong>Authorize</strong>.</li>
+  <li>Roblox sends you back here, your account is linked, and you get the Member role on Discord.</li>
+</ol>
+<p>We only ask Roblox for your user ID and username (<code>openid</code> and <code>profile</code>).
+We never see your Roblox password.</p>
+<p class="muted">Botixirya Status: OK</p>
+""")
+
+
+@app.route('/privacy')
+def privacy():
+    return _page("Privacy Policy", f"""
+<h1>Privacy Policy</h1>
+<p class="muted">Last updated: {LEGAL_UPDATED}</p>
+<p>This policy explains what the Aavixyria app (the “App”, run together with the Botixirya Discord bot)
+collects when you link your Roblox account to your Discord account, and how that data is used.</p>
+
+<h2>What we collect</h2>
+<ul>
+  <li><strong>From Roblox</strong> (with your permission, through Roblox OAuth): your Roblox user ID and username.</li>
+  <li><strong>From Discord</strong>: your Discord user ID and username, because you start the linking from our Discord server.</li>
+  <li>The date and time the link was made.</li>
+</ul>
+<p>We do <strong>not</strong> receive your Roblox password, email address, phone number or payment information.
+The Roblox access token is used once, right after you authorize, to read your user ID and username. It is not stored.</p>
+
+<h2>Permissions we request</h2>
+<ul>
+  <li><code>openid</code>: confirms your Roblox identity (your Roblox user ID).</li>
+  <li><code>profile</code>: reads your Roblox username so moderators can recognise you.</li>
+</ul>
+
+<h2>How we use it</h2>
+<ul>
+  <li>To verify that you own the Roblox account you link, and give you the Member role on the Aavixyria Discord server.</li>
+  <li>To stop one Roblox account from being linked to several Discord accounts.</li>
+  <li>To let server staff see which Roblox account belongs to which member (moderation, support, giveaways and rewards for our Roblox groups).</li>
+</ul>
+<p>We do not sell, rent or share your data with anyone else, and we do not use it for advertising.</p>
+
+<h2>Where it is stored</h2>
+<p>Link records are stored in private, staff-only channels of the Aavixyria Discord server and in the bot's memory
+while it runs (hosted on Koyeb). Only the server owner and authorised staff can see them.</p>
+
+<h2>How long we keep it</h2>
+<p>We keep your link while you are a member of the server. You can ask for it to be deleted at any time.</p>
+
+<h2>Your rights / deleting your data</h2>
+<p>To unlink your account or have your data deleted, open a ticket on the Aavixyria Discord server or message
+the server owner. We will remove your link within 30 days. You can also revoke the App's access at any time in your
+Roblox account settings (Settings → Security / Third-party app access).</p>
+
+<h2>Children</h2>
+<p>The App is only for users who meet the age requirements of both Roblox and Discord.</p>
+
+<h2>Changes</h2>
+<p>If this policy changes, we will update the date above and announce it on the Discord server.</p>
+
+<h2>Contact</h2>
+<p>Questions? Open a ticket on the Aavixyria Discord server.</p>
+<p class="muted">Aavixyria is not affiliated with, endorsed by, or sponsored by Roblox Corporation or Discord Inc.</p>
+""")
+
+
+@app.route('/terms')
+def terms():
+    return _page("Terms of Service", f"""
+<h1>Terms of Service</h1>
+<p class="muted">Last updated: {LEGAL_UPDATED}</p>
+<p>By using the Aavixyria app (the “App”) to link your Roblox account to your Discord account, you agree to these terms.</p>
+
+<h2>1. What the App does</h2>
+<p>The App verifies your Roblox account through the official Roblox login (OAuth) and links it to your Discord account
+on the Aavixyria Discord server. It is free.</p>
+
+<h2>2. Your account</h2>
+<ul>
+  <li>You may only link a Roblox account that you own.</li>
+  <li>Each Roblox account can be linked to only one Discord account.</li>
+  <li>You must follow the Roblox Terms of Use, the Discord Terms of Service and the rules of the Aavixyria Discord server.</li>
+</ul>
+
+<h2>3. Acceptable use</h2>
+<p>Do not try to abuse, attack, overload or get around the App, impersonate someone else, or link accounts you do not own.
+Staff can remove a link or remove access to the server if these terms or the server rules are broken.</p>
+
+<h2>4. Unlinking</h2>
+<p>You can ask for your link to be removed at any time by opening a ticket on the Discord server, and you can revoke the
+App's access in your Roblox account settings. See the <a href="/privacy">Privacy Policy</a> for how your data is handled.</p>
+
+<h2>5. No warranty</h2>
+<p>The App is provided “as is”. We do our best to keep it working, but it may be unavailable at times, and we are not
+responsible for losses caused by downtime, by Roblox or Discord, or by misuse.</p>
+
+<h2>6. Changes</h2>
+<p>We may update these terms. The date above shows the latest version, and changes are announced on the Discord server.</p>
+
+<h2>7. Contact</h2>
+<p>Open a ticket on the Aavixyria Discord server.</p>
+<p class="muted">Aavixyria is not affiliated with, endorsed by, or sponsored by Roblox Corporation or Discord Inc.</p>
+""")
 
 async def apply_donation(user_id: str, username: str, amount: int) -> int:
     entry = donations_data.setdefault(user_id, {"username": username, "total": 0})
