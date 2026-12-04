@@ -807,7 +807,7 @@ confirm who they are on Roblox and give them access.</p>
 <h2>How it works</h2>
 <ol>
   <li>Join the Aavixyria Discord server and accept the rules.</li>
-  <li>In the verification channel, click <strong>“Lier mon compte Roblox 🎮”</strong> (Link my Roblox account).</li>
+  <li>In the verification channel, click <strong>“Link my Roblox account 🎮”</strong>, then <strong>“Connect with Roblox”</strong>.</li>
   <li>You are sent to the official Roblox login page. Sign in and click <strong>Authorize</strong>.</li>
   <li>Roblox sends you back here, your account is linked, and you get the Member role on Discord.</li>
 </ol>
@@ -1161,12 +1161,21 @@ async def notify_oauth_expired(user_id: int):
     try:
         user = await bot.fetch_user(user_id)
         await user.send(
-            "⏱️ **Vérification Roblox expirée**\n"
-            "Ta session a expiré (10 minutes dépassées).\n"
-            "Retourne sur le serveur et clique à nouveau sur le bouton pour recommencer."
+            "⏱️ **Roblox verification expired**\n"
+            "Your session expired (more than 10 minutes).\n"
+            "Go back to the server and click the button again to start over."
         )
     except:
         pass
+
+
+def _result_page(title: str, *lines: str, status: int = 200):
+    """Page affichée après le retour de Roblox (succès ou erreur)."""
+    body = f'<div style="text-align:center;padding-top:24px"><h1>{title}</h1>'
+    body += "".join(f"<p>{line}</p>" for line in lines) + "</div>"
+    return _page("Roblox verification", body), status
+
+
 @app.route('/roblox/callback')
 def roblox_callback():
     import requests as req_lib
@@ -1174,20 +1183,20 @@ def roblox_callback():
     state = request.args.get("state", "")
 
     if not code or not state:
-        return "<h2>❌ Paramètres manquants.</h2>", 400
+        return _result_page("❌ Missing information",
+                            "This page must be opened from the Roblox sign-in. Start again from Discord.", status=400)
 
     if not store.ready or store.restoring:
-        return "<h2>⏳ Le bot est occupé. Recharge cette page dans une minute.</h2>", 503
+        return _result_page("⏳ The bot is busy", "Reload this page in a minute.", status=503)
 
     state_data = oauth_states.pop(state, None)
     if not state_data:
-        return "<h2>❌ Session expirée ou invalide. Recommence depuis Discord.</h2>", 400
+        return _result_page("❌ Session expired or invalid",
+                            "Go back to Discord and click the button again.", status=400)
     if time.time() > state_data.get("expires_at", 0):
         asyncio.run_coroutine_threadsafe(notify_oauth_expired(state_data["user_id"]), bot.loop)
-        return """<html><body style="font-family:sans-serif;text-align:center;padding:60px;background:#1a1a2e;color:white;">
-        <h1>⏱️ Session expirée</h1>
-        <p>Tu as mis plus de 10 minutes. Retourne sur Discord et recommence.</p>
-        </body></html>""", 400
+        return _result_page("⏱️ Session expired",
+                            "You took more than 10 minutes. Go back to Discord and start again.", status=400)
     discord_user_id = state_data["user_id"]
 
     try:
@@ -1205,9 +1214,11 @@ def roblox_callback():
         token_data = token_resp.json()
         access_token = token_data.get("access_token")
         if not access_token:
-            return "<h2>❌ Impossible d'obtenir le token Roblox.</h2>", 400
-    except Exception as e:
-        return f"<h2>❌ Erreur token : {e}</h2>", 500
+            return _result_page("❌ Roblox sign-in failed",
+                                "Roblox did not confirm the sign-in. Go back to Discord and try again.", status=400)
+    except Exception:
+        return _result_page("❌ Roblox is not responding",
+                            "Please try again in a few minutes from Discord.", status=502)
 
     try:
         user_resp = req_lib.get(
@@ -1217,22 +1228,19 @@ def roblox_callback():
         )
         roblox_info = user_resp.json()
         roblox_id       = roblox_info.get("sub", "?")
-        roblox_username = roblox_info.get("preferred_username", "Inconnu")
-    except Exception as e:
-        return f"<h2>❌ Erreur profil Roblox : {e}</h2>", 500
+        roblox_username = roblox_info.get("preferred_username", "Unknown")
+    except Exception:
+        return _result_page("❌ Roblox is not responding",
+                            "Your Roblox profile could not be read. Try again in a few minutes from Discord.", status=502)
 
     asyncio.run_coroutine_threadsafe(
         assign_roblox_role(discord_user_id, roblox_id, roblox_username),
         bot.loop
     )
 
-    return f"""
-    <html><body style="font-family:sans-serif;text-align:center;padding:60px;background:#1a1a2e;color:white;">
-    <h1>✅ Compte Roblox lié !</h1>
-    <p>Bienvenue <strong>{roblox_username}</strong> !</p>
-    <p>Retourne sur Discord pour continuer la vérification.</p>
-    </body></html>
-    """
+    return _result_page("✅ Roblox account linked!",
+                        f"Welcome <strong>{html_escape(roblox_username)}</strong>!",
+                        "You can close this page and go back to Discord.")
 
 
 async def save_roblox_links():
@@ -1340,9 +1348,9 @@ async def assign_roblox_role(discord_user_id: int, roblox_id: str, roblox_userna
 
         try:
             await member.send(
-                f"✅ **Compte Roblox lié avec succès !**\n"
-                f"Roblox : **{roblox_username}**\n"
-                f"Bienvenue dans notre communauté !"
+                f"✅ **Roblox account linked successfully!**\n"
+                f"Roblox: **{roblox_username}**\n"
+                f"Welcome to our community!"
             )
         except:
             pass
@@ -3138,24 +3146,24 @@ class VerifyView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="J'ai lu le règlement ✅", style=discord.ButtonStyle.success, custom_id="verify_user")
+    @discord.ui.button(label="I have read the rules ✅", style=discord.ButtonStyle.success, custom_id="verify_user")
     async def verify(self, interaction: discord.Interaction, button: discord.ui.Button):
         if in_quarantine(interaction.user.id):
-            return await interaction.response.send_message("🔒 Tu es en quarantaine : contacte le propriétaire du serveur.", ephemeral=True)
+            return await interaction.response.send_message("🔒 You are in quarantine: contact the server owner.", ephemeral=True)
         if raid_mode_active():
             return await interaction.response.send_message(
-                "🛡️ La vérification est suspendue quelques minutes (trop d'arrivées d'un coup). Réessaie un peu plus tard.", ephemeral=True)
+                "🛡️ Verification is paused for a few minutes (too many people joining at once). Please try again a bit later.", ephemeral=True)
         linked_role     = interaction.guild.get_role(ROLE_ROBLOX_LINKED_ID)
         verified_role   = interaction.guild.get_role(ROLE_VERIFIED_ID)
         unverified_role = interaction.guild.get_role(ROLE_UNVERIFIED_ID)
 
         if verified_role and verified_role in interaction.user.roles:
             return await interaction.response.send_message(
-                "✅ Tu es déjà membre du serveur !", ephemeral=True
+                "✅ You are already a member of the server!", ephemeral=True
             )
         if linked_role and linked_role in interaction.user.roles:
             return await interaction.response.send_message(
-                "🎮 Tu es déjà en cours de vérification Roblox !\nRends-toi dans le salon de vérification.", ephemeral=True
+                f"🎮 You already accepted the rules!\nGo to <#{ROBLOX_VERIFY_CHANNEL_ID}> to link your Roblox account.", ephemeral=True
             )
 
         try:
@@ -3164,7 +3172,7 @@ class VerifyView(discord.ui.View):
             if unverified_role and unverified_role in interaction.user.roles:
                 await interaction.user.remove_roles(unverified_role, reason="Règlement accepté")
         except Exception as e:
-            return await interaction.response.send_message(f"❌ Erreur : {e}", ephemeral=True)
+            return await interaction.response.send_message("❌ Something went wrong. Please contact the staff.", ephemeral=True)
 
         # Log dans verif-history
         verif_chan = bot.get_channel(VERIF_HISTORY_LOG_CHANNEL_ID)
@@ -3180,7 +3188,7 @@ class VerifyView(discord.ui.View):
             await verif_chan.send(embed=embed)
 
         await interaction.response.send_message(
-            "✅ Règlement accepté ! Rends-toi maintenant dans le salon de vérification pour lier ton compte Roblox.",
+            f"✅ Rules accepted! Now go to <#{ROBLOX_VERIFY_CHANNEL_ID}> to link your Roblox account.",
             ephemeral=True
         )
 
@@ -3189,23 +3197,23 @@ class RobloxVerifyView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Lier mon compte Roblox 🎮", style=discord.ButtonStyle.blurple, custom_id="roblox_link_btn")
+    @discord.ui.button(label="Link my Roblox account 🎮", style=discord.ButtonStyle.blurple, custom_id="roblox_link_btn")
     async def roblox_link(self, interaction: discord.Interaction, button: discord.ui.Button):
         if in_quarantine(interaction.user.id):
-            return await interaction.response.send_message("🔒 Tu es en quarantaine : contacte le propriétaire du serveur.", ephemeral=True)
+            return await interaction.response.send_message("🔒 You are in quarantine: contact the server owner.", ephemeral=True)
         if raid_mode_active():
             return await interaction.response.send_message(
-                "🛡️ La vérification est suspendue quelques minutes (trop d'arrivées d'un coup). Réessaie un peu plus tard.", ephemeral=True)
+                "🛡️ Verification is paused for a few minutes (too many people joining at once). Please try again a bit later.", ephemeral=True)
         linked_role   = interaction.guild.get_role(ROLE_ROBLOX_LINKED_ID)
         verified_role = interaction.guild.get_role(ROLE_VERIFIED_ID)
 
         if verified_role and verified_role in interaction.user.roles:
             return await interaction.response.send_message(
-                "✅ Ton compte Roblox est déjà lié, tu es membre !", ephemeral=True
+                "✅ Your Roblox account is already linked, you are a member!", ephemeral=True
             )
         if linked_role and linked_role not in interaction.user.roles:
             return await interaction.response.send_message(
-                "❌ Tu dois d'abord lire et accepter le règlement.", ephemeral=True
+                f"❌ You need to read and accept the rules first in <#{VERIFY_CHANNEL_ID}>.", ephemeral=True
             )
 
         state = str(uuid.uuid4())
@@ -3224,17 +3232,17 @@ class RobloxVerifyView(discord.ui.View):
         )
 
         embed = discord.Embed(
-            title="🔗 Liaison compte Roblox",
+            title="🔗 Link your Roblox account",
             description=(
-                "Clique sur le bouton ci-dessous pour lier ton compte Roblox.\n\n"
-                "Tu seras redirigé vers Roblox pour autoriser la connexion.\n"
-                "Une fois terminé, reviens sur Discord !"
+                "Click the button below to link your Roblox account.\n\n"
+                "You will be sent to the official Roblox website to approve the connection.\n"
+                "When it's done, come back to Discord!"
             ),
             color=discord.Color.blurple()
         )
         link_view = discord.ui.View()
         link_view.add_item(discord.ui.Button(
-            label="Connecter avec Roblox",
+            label="Connect with Roblox",
             url=oauth_url,
             style=discord.ButtonStyle.link,
             emoji="🎮"
@@ -4592,8 +4600,8 @@ async def setupverify(ctx):
         return await ctx.send("❌ Salon du règlement introuvable.")
 
     embed = discord.Embed(
-        title="📋 Règlement",
-        description="Lis le règlement, puis clique sur le bouton ci-dessous pour l'accepter.",
+        title="📋 Rules",
+        description="Read the rules, then click the button below to accept them.",
         color=discord.Color.green()
     )
     await chan.send(embed=embed, view=VerifyView())
@@ -4609,12 +4617,13 @@ async def setuprobloxverify(ctx):
         return await ctx.send("❌ Salon de vérification introuvable.")
 
     embed = discord.Embed(
-        title="🎮 Vérification Roblox",
+        title="🎮 Roblox verification",
         description=(
-            "Pour accéder au serveur, tu dois lier ton compte Roblox.\n\n"
-            "Clique sur le bouton ci-dessous pour commencer la liaison.\n"
-            "Tu seras redirigé vers Roblox pour autoriser la connexion.\n\n"
-            "Une fois terminé, tu obtiendras automatiquement le rôle **Membre**. ✅"
+            "To access the server, you need to link your Roblox account.\n\n"
+            "Click the button below to start.\n"
+            "You will be sent to the official Roblox website to approve the connection.\n\n"
+            "When it's done, you automatically get the **Member** role. ✅\n"
+            f"You can unlink at any time with `{COMMAND_PREFIX}unlink`."
         ),
         color=discord.Color.blurple()
     )
@@ -4746,32 +4755,32 @@ class UnlinkConfirmView(discord.ui.View):
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message("❌ Ce bouton n'est pas pour toi.", ephemeral=True)
+            await interaction.response.send_message("❌ This button is not for you.", ephemeral=True)
             return False
         return True
 
     async def on_timeout(self):
         if self.message and not self.used:
             try:
-                await self.message.edit(content="⌛ Annulé (aucune réponse). Rien n'a changé.", embed=None, view=None)
+                await self.message.edit(content="⌛ Cancelled (no answer). Nothing changed.", embed=None, view=None)
             except discord.HTTPException:
                 pass
 
-    @discord.ui.button(label="Délier mon compte", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Unlink my account", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
         if self.used:
-            return await interaction.response.send_message("⏳ Déjà en cours.", ephemeral=True)
+            return await interaction.response.send_message("⏳ Already in progress.", ephemeral=True)
         self.used = True
         self.stop()
         member = interaction.user
         if in_quarantine(member.id):
             return await interaction.response.edit_message(
-                content="🔒 Tu es en quarantaine : contacte le propriétaire du serveur.", embed=None, view=None)
+                content="🔒 You are in quarantine: contact the server owner.", embed=None, view=None)
 
         data, role_error = await unlink_member(member, "Liaison Roblox supprimée par le membre (unlink)")
         if data is None:
             return await interaction.response.edit_message(
-                content="ℹ️ Aucun compte Roblox n'est lié à ton compte Discord.", embed=None, view=None)
+                content="ℹ️ No Roblox account is linked to your Discord account.", embed=None, view=None)
         username = data.get("roblox_username", "?")
 
         verif_chan = bot.get_channel(VERIF_HISTORY_LOG_CHANNEL_ID)
@@ -4792,46 +4801,46 @@ class UnlinkConfirmView(discord.ui.View):
             await send_log(f"⚠️ <@{OWNER_ID}> **Unlink** : liaison de {member.mention} supprimée, mais rôles "
                            f"non modifiés (`{type(role_error).__name__}`). À corriger à la main.")
             return await interaction.response.edit_message(
-                content=(f"🔓 Ton compte Roblox **{username}** a été délié et tes données de liaison sont supprimées.\n"
-                         f"⚠️ Je n'ai pas pu modifier tes rôles : le staff a été prévenu."),
+                content=(f"🔓 Your Roblox account **{username}** has been unlinked and your link data was deleted.\n"
+                         f"⚠️ I could not update your roles: the staff has been notified."),
                 embed=None, view=None)
 
         await interaction.response.edit_message(
             content=(
-                f"🔓 **Ton compte Roblox `{username}` a été délié.** Tes données de liaison sont supprimées.\n"
-                f"Tu n'as plus le rôle **Membre**. Pour revenir, va dans <#{ROBLOX_VERIFY_CHANNEL_ID}> "
-                f"et clique sur « Lier mon compte Roblox 🎮 ».\n"
-                f"Pour retirer aussi l'accès de l'app côté Roblox : paramètres Roblox → applications autorisées."
+                f"🔓 **Your Roblox account `{username}` has been unlinked.** Your link data was deleted.\n"
+                f"You no longer have the **Member** role. To come back, go to <#{ROBLOX_VERIFY_CHANNEL_ID}> "
+                f"and click \"Link my Roblox account 🎮\".\n"
+                f"To also remove the app's access on Roblox: Roblox settings → authorized apps."
             ),
             embed=None, view=None)
 
-    @discord.ui.button(label="Annuler", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction, button):
         self.used = True
         self.stop()
-        await interaction.response.edit_message(content="✅ Annulé, ton compte reste lié.", embed=None, view=None)
+        await interaction.response.edit_message(content="✅ Cancelled, your account stays linked.", embed=None, view=None)
 
 
 @bot.command()
 async def unlink(ctx):
     """Délie son propre compte Roblox (avec confirmation)."""
     if not ctx.guild:
-        return await ctx.send("❌ Utilise cette commande sur le serveur.")
+        return await ctx.send("❌ Use this command on the server.")
     if in_quarantine(ctx.author.id):
-        return await ctx.send("🔒 Tu es en quarantaine : contacte le propriétaire du serveur.")
+        return await ctx.send("🔒 You are in quarantine: contact the server owner.")
     data = roblox_links.get(str(ctx.author.id))
     if not data:
-        return await ctx.send("ℹ️ Aucun compte Roblox n'est lié à ton compte Discord.")
+        return await ctx.send("ℹ️ No Roblox account is linked to your Discord account.")
 
     embed = discord.Embed(
-        title="🔓 Délier ton compte Roblox ?",
+        title="🔓 Unlink your Roblox account?",
         description=(
-            f"Compte Roblox lié : **{data.get('roblox_username', '?')}**\n\n"
-            "Si tu confirmes :\n"
-            "• ta liaison Roblox est **supprimée** de nos données ;\n"
-            "• tu **perds le rôle Membre** et l'accès au serveur ;\n"
-            f"• tu pourras te relier quand tu veux depuis <#{ROBLOX_VERIFY_CHANNEL_ID}>.\n\n"
-            "Ton XP, tes invitations et tes donations sont conservés."
+            f"Linked Roblox account: **{data.get('roblox_username', '?')}**\n\n"
+            "If you confirm:\n"
+            "• your Roblox link is **deleted** from our data;\n"
+            "• you **lose the Member role** and access to the server;\n"
+            f"• you can link again at any time from <#{ROBLOX_VERIFY_CHANNEL_ID}>.\n\n"
+            "Your XP, invites and donations are kept."
         ),
         color=discord.Color.orange())
     view = UnlinkConfirmView(ctx.author.id)
