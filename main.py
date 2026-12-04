@@ -1054,12 +1054,14 @@ The Roblox access token is used once, right after you authorize, to read your us
 while it runs (hosted on Koyeb). Only the server owner and authorised staff can see them.</p>
 
 <h2>How long we keep it</h2>
-<p>We keep your link while you are a member of the server. You can ask for it to be deleted at any time.</p>
+<p>We keep your link while you are a member of the server. It is deleted automatically when you leave the server
+or when you unlink your account.</p>
 
 <h2>Your rights / deleting your data</h2>
-<p>To unlink your account or have your data deleted, open a ticket on the Aavixyria Discord server or message
-the server owner. We will remove your link within 30 days. You can also revoke the App's access at any time in your
-Roblox account settings (Settings → Security / Third-party app access).</p>
+<p>You can unlink your account at any time by typing <code>&lt;aav&gt;unlink</code> on the Aavixyria Discord server
+and confirming. Your link is deleted immediately. You can also open a ticket or message the server owner, and we will
+remove it within 30 days. You can revoke the App's access at any time in your Roblox account settings
+(authorized / third-party apps).</p>
 
 <h2>Children</h2>
 <p>The App is only for users who meet the age requirements of both Roblox and Discord.</p>
@@ -1096,8 +1098,9 @@ on the Aavixyria Discord server. It is free.</p>
 Staff can remove a link or remove access to the server if these terms or the server rules are broken.</p>
 
 <h2>4. Unlinking</h2>
-<p>You can ask for your link to be removed at any time by opening a ticket on the Discord server, and you can revoke the
-App's access in your Roblox account settings. See the <a href="/privacy">Privacy Policy</a> for how your data is handled.</p>
+<p>You can unlink your account at any time with the <code>&lt;aav&gt;unlink</code> command on the Discord server
+(or by opening a ticket), and you can revoke the App's access in your Roblox account settings. Unlinking removes the
+Member role until you link again. See the <a href="/privacy">Privacy Policy</a> for how your data is handled.</p>
 
 <h2>5. No warranty</h2>
 <p>The App is provided “as is”. We do our best to keep it working, but it may be unavailable at times, and we are not
@@ -4475,7 +4478,8 @@ async def help(ctx):
         f"**{COMMAND_PREFIX}streak (@user)** : Streak de daily consécutifs."
     ), inline=False)
     embed.add_field(name="🎮 Roblox", value=(
-        f"**{COMMAND_PREFIX}profile (@user / pseudo)** : Profil complet d'un membre (Roblox, niveau, invitations). Sans argument = ton propre profil."
+        f"**{COMMAND_PREFIX}profile (@user / pseudo)** : Profil complet d'un membre (Roblox, niveau, invitations). Sans argument = ton propre profil.\n"
+        f"**{COMMAND_PREFIX}unlink** : Délie ton compte Roblox et supprime ta liaison (tu perds le rôle Membre jusqu'à ta prochaine liaison)."
     ), inline=False)
     embed.add_field(name="💸 Donations", value=(
         f"**{COMMAND_PREFIX}RobuxLeaderBoard** : Affiche le topboard complet dans le salon courant.\n"
@@ -4703,6 +4707,135 @@ async def ManualLink(ctx, user: discord.Member, *, roblox_identifier: str):
         f"✅ {user.mention} a été lié manuellement au compte Roblox **{roblox_username}** (`{roblox_id}`).\n"
         f"Rôle Membre attribué."
     )
+
+
+async def unlink_member(member: discord.Member, reason: str):
+    """
+    Supprime la liaison Roblox d'un membre, retire Membre et rend le rôle du salon de vérification
+    pour qu'il puisse se relier. Retourne (liaison supprimée ou None, erreur de rôles ou None).
+    """
+    data = roblox_links.pop(str(member.id), None)
+    if data is None:
+        return None, None
+    await save_roblox_links()       # en cas d'échec : retenté automatiquement
+
+    guild = member.guild
+    key = f"{guild.id}:{member.id}"
+    if key in mutes_data:
+        mutes_data[key]["had_verified"] = False   # pas de rôle Membre rendu à la fin du mute
+        await store.sync("mutes")
+
+    verified_role = guild.get_role(ROLE_VERIFIED_ID)
+    linked_role   = guild.get_role(ROLE_ROBLOX_LINKED_ID)
+    try:
+        if verified_role and verified_role in member.roles:
+            await member.remove_roles(verified_role, reason=reason)
+        if linked_role and linked_role not in member.roles:
+            await member.add_roles(linked_role, reason=reason)
+    except Exception as e:
+        return data, e
+    return data, None
+
+
+class UnlinkConfirmView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=60)
+        self.author_id = author_id
+        self.used = False
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("❌ Ce bouton n'est pas pour toi.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message and not self.used:
+            try:
+                await self.message.edit(content="⌛ Annulé (aucune réponse). Rien n'a changé.", embed=None, view=None)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Délier mon compte", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        if self.used:
+            return await interaction.response.send_message("⏳ Déjà en cours.", ephemeral=True)
+        self.used = True
+        self.stop()
+        member = interaction.user
+        if in_quarantine(member.id):
+            return await interaction.response.edit_message(
+                content="🔒 Tu es en quarantaine : contacte le propriétaire du serveur.", embed=None, view=None)
+
+        data, role_error = await unlink_member(member, "Liaison Roblox supprimée par le membre (unlink)")
+        if data is None:
+            return await interaction.response.edit_message(
+                content="ℹ️ Aucun compte Roblox n'est lié à ton compte Discord.", embed=None, view=None)
+        username = data.get("roblox_username", "?")
+
+        verif_chan = bot.get_channel(VERIF_HISTORY_LOG_CHANNEL_ID)
+        if verif_chan:
+            embed = discord.Embed(title="🔓 Compte Roblox délié", color=discord.Color.orange(),
+                                  timestamp=discord.utils.utcnow())
+            embed.set_thumbnail(url=member.display_avatar.url)
+            embed.add_field(name="Discord",   value=f"{member.mention} (`{member.id}`)", inline=True)
+            embed.add_field(name="Roblox",    value=f"**{username}**",                   inline=True)
+            embed.add_field(name="Roblox ID", value=f"`{data.get('roblox_id', '?')}`",  inline=True)
+            embed.add_field(name="Par",       value="Le membre lui-même (`unlink`)",     inline=True)
+            try:
+                await verif_chan.send(embed=embed)
+            except discord.HTTPException:
+                pass
+
+        if role_error is not None:
+            await send_log(f"⚠️ <@{OWNER_ID}> **Unlink** : liaison de {member.mention} supprimée, mais rôles "
+                           f"non modifiés (`{type(role_error).__name__}`). À corriger à la main.")
+            return await interaction.response.edit_message(
+                content=(f"🔓 Ton compte Roblox **{username}** a été délié et tes données de liaison sont supprimées.\n"
+                         f"⚠️ Je n'ai pas pu modifier tes rôles : le staff a été prévenu."),
+                embed=None, view=None)
+
+        await interaction.response.edit_message(
+            content=(
+                f"🔓 **Ton compte Roblox `{username}` a été délié.** Tes données de liaison sont supprimées.\n"
+                f"Tu n'as plus le rôle **Membre**. Pour revenir, va dans <#{ROBLOX_VERIFY_CHANNEL_ID}> "
+                f"et clique sur « Lier mon compte Roblox 🎮 ».\n"
+                f"Pour retirer aussi l'accès de l'app côté Roblox : paramètres Roblox → applications autorisées."
+            ),
+            embed=None, view=None)
+
+    @discord.ui.button(label="Annuler", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        self.used = True
+        self.stop()
+        await interaction.response.edit_message(content="✅ Annulé, ton compte reste lié.", embed=None, view=None)
+
+
+@bot.command()
+async def unlink(ctx):
+    """Délie son propre compte Roblox (avec confirmation)."""
+    if not ctx.guild:
+        return await ctx.send("❌ Utilise cette commande sur le serveur.")
+    if in_quarantine(ctx.author.id):
+        return await ctx.send("🔒 Tu es en quarantaine : contacte le propriétaire du serveur.")
+    data = roblox_links.get(str(ctx.author.id))
+    if not data:
+        return await ctx.send("ℹ️ Aucun compte Roblox n'est lié à ton compte Discord.")
+
+    embed = discord.Embed(
+        title="🔓 Délier ton compte Roblox ?",
+        description=(
+            f"Compte Roblox lié : **{data.get('roblox_username', '?')}**\n\n"
+            "Si tu confirmes :\n"
+            "• ta liaison Roblox est **supprimée** de nos données ;\n"
+            "• tu **perds le rôle Membre** et l'accès au serveur ;\n"
+            f"• tu pourras te relier quand tu veux depuis <#{ROBLOX_VERIFY_CHANNEL_ID}>.\n\n"
+            "Ton XP, tes invitations et tes donations sont conservés."
+        ),
+        color=discord.Color.orange())
+    view = UnlinkConfirmView(ctx.author.id)
+    view.message = await ctx.send(embed=embed, view=view)
 
 @bot.command()
 async def kill(ctx):
