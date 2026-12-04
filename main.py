@@ -24,7 +24,8 @@ from pymongo import AsyncMongoClient, DeleteOne, ReplaceOne, UpdateOne
 from pymongo.errors import PyMongoError
 from flask import Flask, request
 import requests as req_lib
-from threading import Thread
+from threading import Thread, Lock
+from html import escape as html_escape
 
 # ==========================================
 # VARIABLES MODIFIABLES (VISIBLES)
@@ -779,11 +780,11 @@ app = Flask('')
 
 LEGAL_UPDATED = "December 4, 2026"
 
-def _page(title: str, body: str) -> str:
+def _page(title: str, body: str, head: str = "") -> str:
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · Aavixyria</title>
+<title>{title} · Aavixyria</title>{head}
 <style>
   body{{font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#1a1a2e;color:#e8e8f0;margin:0;line-height:1.6}}
   main{{max-width:760px;margin:0 auto;padding:48px 24px}}
@@ -791,7 +792,7 @@ def _page(title: str, body: str) -> str:
   a{{color:#8ab4ff}} nav{{margin-bottom:32px}} nav a{{margin-right:16px}}
   .muted{{color:#9a9ab0;font-size:.9em}}
 </style></head><body><main>
-<nav><a href="/">Home</a><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a></nav>
+<nav><a href="/">Home</a><a href="/status">Status</a><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a></nav>
 {body}
 </main></body></html>"""
 
@@ -812,8 +813,209 @@ confirm who they are on Roblox and give them access.</p>
 </ol>
 <p>We only ask Roblox for your user ID and username (<code>openid</code> and <code>profile</code>).
 We never see your Roblox password.</p>
-<p class="muted">Botixirya Status: OK</p>
 """)
+
+
+# --- Page d'état publique (/status et /status.json) ---
+# Les mêmes vérifications que la commande <aav>status, sans aucun détail sensible.
+STATUS_CACHE_SECONDS = 30
+_status_cache = {"at": 0, "data": None}
+_status_lock = Lock()
+
+
+def _ago_text(stamp) -> str:
+    if not stamp:
+        return "never"
+    s = max(0, int(time.time() - stamp))
+    if s < 60:
+        return f"{s}s ago"
+    if s < 3600:
+        return f"{s // 60} min ago"
+    if s < 86400:
+        return f"{s // 3600} h ago"
+    return f"{s // 86400} d ago"
+
+
+def _on_bot_loop(make_coro, timeout=5):
+    """Exécute une coroutine sur la boucle du bot depuis le thread Flask."""
+    loop = bot.loop
+    return asyncio.run_coroutine_threadsafe(make_coro(), loop).result(timeout)
+
+
+def _discord_ok() -> bool:
+    try:
+        return bot.is_ready() and not bot.is_closed()
+    except Exception:
+        return False
+
+
+def collect_status() -> dict:
+    checks = []
+
+    def add(name, state, detail):      # state : ok, warn, down, wait
+        checks.append({"name": name, "state": state, "detail": detail})
+
+    # 1. Connexion Discord
+    discord_ok = _discord_ok()
+    if discord_ok:
+        lat = bot.latency
+        ms = round(lat * 1000) if math.isfinite(lat) else None
+        uptime = _ago_text(BOT_STARTED_AT).replace(" ago", "")
+        if ms is not None and ms > 1000:
+            add("Discord bot", "warn", f"Connected, but slow ({ms} ms). Commands may lag.")
+        else:
+            add("Discord bot", "ok", f"Connected · {ms if ms is not None else '?'} ms · up for {uptime}")
+    else:
+        add("Discord bot", "down", "Not connected to Discord (starting up or offline).")
+
+    # 2. Base de données
+    db_ok = False
+    if store.restoring:
+        add("Database", "warn", "Maintenance: a backup is being restored. Commands are paused.")
+    elif not store.ready:
+        add("Database", "down", "Not loaded (starting up, or the database can't be reached).")
+    elif not discord_ok:
+        add("Database", "wait", "Loaded, waiting for the Discord connection to check it.")
+    else:
+        try:
+            start = time.perf_counter()
+            _on_bot_loop(lambda: store.db.command("ping"))
+            ms = round((time.perf_counter() - start) * 1000)
+            db_ok = True
+            if store.dirty and time.time() - store.last_alert < 900:
+                add("Database", "warn", "Reachable, but some saves failed recently. Retrying automatically.")
+            else:
+                add("Database", "ok", f"Connected · {ms} ms")
+        except Exception:
+            add("Database", "down", "Can't reach the database. Changes are kept in memory until it's back.")
+
+    # 3. Vérification Roblox (OAuth)
+    if not ROBLOX_CLIENT_SECRET:
+        add("Roblox verification", "down", "Not configured.")
+    elif not (discord_ok and store.ready) or store.restoring:
+        add("Roblox verification", "down", "Unavailable while the bot or database is offline.")
+    elif raid_mode_active():
+        mins = max(1, int((raid_mode.get("until", 0) - time.time()) // 60) + 1)
+        add("Roblox verification", "warn", f"Paused by anti-raid protection (about {mins} min left).")
+    else:
+        try:
+            r = req_lib.get("https://apis.roblox.com/oauth/.well-known/openid-configuration", timeout=5)
+            if r.status_code == 200:
+                add("Roblox verification", "ok", "Working. Members can link their Roblox account.")
+            else:
+                add("Roblox verification", "warn", f"Roblox login is having trouble (HTTP {r.status_code}).")
+        except Exception:
+            add("Roblox verification", "warn", "Roblox login isn't responding right now.")
+
+    # 4. Statistiques des groupes Roblox (ventes + fonds)
+    problems = []
+    if cookie_status["ok"] is False:
+        problems.append("Roblox connection for group stats isn't working")
+    for label in ("UGC", "Clothing"):
+        st = purchase_status.get(label, {})
+        if st.get("error"):
+            if st["error"] == "HTTP 429":
+                problems.append(f"{label} sales: Roblox is rate-limiting, retrying (last read {_ago_text(st.get('ok'))})")
+            else:
+                problems.append(f"{label} sales can't be read (last read {_ago_text(st.get('ok'))})")
+    if problems:
+        add("Roblox group stats", "warn", "; ".join(problems) + ". Total Raised may be behind.")
+    elif not any(purchase_status.get(l, {}).get("ok") for l in ("UGC", "Clothing")):
+        add("Roblox group stats", "wait", "Not checked yet since the last restart.")
+    else:
+        last = max(purchase_status.get(l, {}).get("ok", 0) for l in ("UGC", "Clothing"))
+        add("Roblox group stats", "ok", f"Sales and funds up to date (checked {_ago_text(last)}).")
+
+    # 5. Dons
+    if DONATION_SECRET and DONATION_SECRET != "change_moi":
+        add("Donations", "ok", "Accepting in-game donations.")
+    else:
+        add("Donations", "down", "Disabled (not configured).")
+
+    # 6. Copies de secours
+    last = backup_meta.get("last") if isinstance(backup_meta, dict) else None
+    today = discord.utils.utcnow().strftime("%Y-%m-%d")
+    yesterday = (discord.utils.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
+    if last in (today, yesterday):
+        add("Daily backup", "ok", f"Last backup: {last}")
+    elif not discord_ok:
+        add("Daily backup", "wait", f"Last backup: {last or 'none'}. Waiting for the bot to start.")
+    else:
+        add("Daily backup", "warn", f"Last backup: {last or 'none'}. Older than a day.")
+
+    # 7. Tâches automatiques
+    if not discord_ok:
+        add("Background tasks", "wait", "Start once the bot is connected.")
+    else:
+        stopped = [l for l in ALL_LOOPS if not l.is_running()]
+        if stopped:
+            add("Background tasks", "warn",
+                f"{len(stopped)} of {len(ALL_LOOPS)} stopped (giveaways, timers, counters…). Restarting automatically.")
+        else:
+            add("Background tasks", "ok", f"All {len(ALL_LOOPS)} running (giveaways, tempbans, counters, backups…).")
+
+    core_down = any(c["state"] == "down" for c in checks[:2])
+    if core_down:
+        overall = "DOWN"
+    elif any(c["state"] in ("warn", "down") for c in checks):
+        overall = "DEGRADED"
+    else:
+        overall = "OK"
+    return {"overall": overall, "checked_at": int(time.time()), "checks": checks}
+
+
+def get_status() -> dict:
+    with _status_lock:
+        if _status_cache["data"] is None or time.time() - _status_cache["at"] > STATUS_CACHE_SECONDS:
+            try:
+                _status_cache["data"] = collect_status()
+            except Exception:
+                _status_cache["data"] = {"overall": "DOWN", "checked_at": int(time.time()), "checks": [
+                    {"name": "Status check", "state": "down", "detail": "The status check itself failed."}]}
+            _status_cache["at"] = time.time()
+        return _status_cache["data"]
+
+
+@app.route('/status.json')
+def status_json():
+    data = get_status()
+    return data, (503 if data["overall"] == "DOWN" else 200)
+
+
+@app.route('/status')
+def status_page():
+    data = get_status()
+    headline = {
+        "OK":       ("#2ecc71", "All systems operational"),
+        "DEGRADED": ("#f1c40f", "Some parts are having issues"),
+        "DOWN":     ("#e74c3c", "Major outage"),
+    }[data["overall"]]
+    icons = {"ok": ("#2ecc71", "Operational"), "warn": ("#f1c40f", "Issues"),
+             "down": ("#e74c3c", "Down"), "wait": ("#9a9ab0", "Waiting")}
+    rows = ""
+    for c in data["checks"]:
+        color, label = icons[c["state"]]
+        rows += (f'<div class="row"><span class="dot" style="background:{color}"></span>'
+                 f'<div class="txt"><strong>{html_escape(c["name"])}</strong>'
+                 f'<span class="state" style="color:{color}">{label}</span>'
+                 f'<div class="muted">{html_escape(c["detail"])}</div></div></div>')
+    checked = time.strftime("%H:%M:%S UTC", time.gmtime(data["checked_at"]))
+    body = f"""
+<style>
+  .banner{{border-radius:12px;padding:20px 24px;margin-bottom:24px;background:#24243e;border-left:6px solid {headline[0]}}}
+  .banner h1{{margin:0;font-size:1.5em}}
+  .row{{display:flex;gap:14px;align-items:flex-start;background:#24243e;border-radius:10px;padding:14px 18px;margin-bottom:10px}}
+  .dot{{width:12px;height:12px;border-radius:50%;margin-top:7px;flex:none}}
+  .txt{{flex:1}} .state{{float:right;font-size:.9em;font-weight:600}}
+</style>
+<div class="banner"><h1>{headline[1]}</h1>
+<div class="muted">Botixirya Status: {data["overall"]}</div></div>
+{rows}
+<p class="muted">Checked at {checked}. This page refreshes every minute.
+Machine-readable version: <a href="/status.json">/status.json</a></p>
+"""
+    return _page("Status", body, head='\n<meta http-equiv="refresh" content="60">'), \
+        (503 if data["overall"] == "DOWN" else 200)
 
 
 @app.route('/privacy')
